@@ -31,42 +31,69 @@ pub fn extract_imdb_id(text: &str) -> Option<String> {
     None
 }
 
-/// Simple, deterministic filename parser preserving title, year, SxxEyy, and IMDb ID.
+/// Multi-stage Telegram filename cleaner & parser:
+/// 1. Strips @channels, [tags], file extensions, and punctuation noise
+/// 2. Detects SxxEyy (series) or year (movie)
+/// 3. Trims language/release/quality junk ("Movie in Multiple Language ...", "Dual Audio", "1080p", etc.)
 pub fn parse_media_meta(raw_name: &str) -> ParsedMediaMeta {
     let imdb_id = extract_imdb_id(raw_name);
-    let cleaned = raw_name
-        .replace(['.', '_', '-'], " ")
+
+    // Stage 1: remove extension, bracketed tags, and @mentions
+    let mut s = raw_name.to_string();
+    for ext in [".mkv", ".mp4", ".avi", ".mov", ".webm", ".ts"] {
+        if let Some(pos) = s.to_ascii_lowercase().rfind(ext) {
+            if pos + ext.len() == s.len() {
+                s.truncate(pos);
+            }
+        }
+    }
+    let s = strip_delimited(&s, '[', ']');
+    let s = strip_delimited(&s, '(', ')');
+    let cleaned = s
+        .replace(['.', '_', '-', '|', '/', '\\'], " ")
         .trim()
         .to_string();
 
-    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
-    let mut title_tokens = Vec::new();
+    let tokens: Vec<&str> = cleaned
+        .split_whitespace()
+        .filter(|t| !t.starts_with('@'))
+        .collect();
+    let mut title_tokens: Vec<String> = Vec::new();
     let mut year: Option<String> = None;
     let mut season: Option<u32> = None;
     let mut episode: Option<u32> = None;
 
     for tok in tokens {
-        let lower = tok.to_ascii_lowercase();
-        if let Some((s, e)) = parse_season_episode(&lower) {
-            season = Some(s);
-            episode = Some(e);
+        let lower = tok
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase();
+        if let Some((sec, ep)) = parse_season_episode(&lower) {
+            season = Some(sec);
+            episode = Some(ep);
             break;
         }
-        if tok.len() == 4 && tok.chars().all(|c| c.is_ascii_digit()) {
-            if let Ok(y) = tok.parse::<u32>() {
+        if lower.len() == 4 && lower.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(y) = lower.parse::<u32>() {
                 if (1900..=2099).contains(&y) {
-                    year = Some(tok.to_string());
+                    year = Some(lower);
                     break;
                 }
             }
         }
-        if matches!(
-            lower.as_str(),
-            "1080p" | "2160p" | "720p" | "480p" | "4k" | "hdr" | "webrip" | "bluray" | "x264" | "x265" | "hevc" | "mkv" | "mp4"
-        ) {
+        if is_noise_token(&lower) {
             break;
         }
-        title_tokens.push(tok);
+        title_tokens.push(tok.to_string());
+    }
+
+    // Trim trailing filler words like "in", "the", "full"
+    while let Some(last) = title_tokens.last() {
+        let l = last.to_ascii_lowercase();
+        if matches!(l.as_str(), "in" | "with" | "full" | "hd" | "by" | "from" | "of") {
+            title_tokens.pop();
+        } else {
+            break;
+        }
     }
 
     let title = if title_tokens.is_empty() {
@@ -83,6 +110,85 @@ pub fn parse_media_meta(raw_name: &str) -> ParsedMediaMeta {
         episode,
         is_series: season.is_some() && episode.is_some(),
     }
+}
+
+fn strip_delimited(input: &str, open: char, close: char) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut depth = 0usize;
+    for ch in input.chars() {
+        if ch == open {
+            depth += 1;
+        } else if ch == close && depth > 0 {
+            depth -= 1;
+        } else if depth == 0 {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_noise_token(lower: &str) -> bool {
+    matches!(
+        lower,
+        "movie"
+            | "film"
+            | "multiple"
+            | "multi"
+            | "language"
+            | "languages"
+            | "lang"
+            | "dual"
+            | "audio"
+            | "dubbed"
+            | "dub"
+            | "sub"
+            | "subs"
+            | "esub"
+            | "esubs"
+            | "hindi"
+            | "tamil"
+            | "telugu"
+            | "malayalam"
+            | "kannada"
+            | "english"
+            | "bengali"
+            | "marathi"
+            | "punjabi"
+            | "org"
+            | "original"
+            | "1080p"
+            | "2160p"
+            | "720p"
+            | "480p"
+            | "360p"
+            | "4k"
+            | "uhd"
+            | "fhd"
+            | "hdrip"
+            | "webrip"
+            | "webdl"
+            | "bluray"
+            | "brrip"
+            | "hdtv"
+            | "dvdrip"
+            | "hdr"
+            | "hdr10"
+            | "dv"
+            | "hevc"
+            | "x264"
+            | "x265"
+            | "h264"
+            | "h265"
+            | "aac"
+            | "ac3"
+            | "ddp"
+            | "atmos"
+            | "amzn"
+            | "nf"
+            | "dsnp"
+            | "mkv"
+            | "mp4"
+    )
 }
 
 fn parse_season_episode(lower: &str) -> Option<(u32, u32)> {
@@ -270,5 +376,12 @@ mod tests {
         assert_eq!(m.season, Some(2));
         assert_eq!(m.episode, Some(3));
         assert!(m.is_series);
+    }
+
+    #[test]
+    fn strips_telegram_language_and_release_noise() {
+        let m = parse_media_meta("Madagascar 3: Europe's Most Wanted Movie in Multiple Language T");
+        assert_eq!(m.title, "Madagascar 3: Europe's Most Wanted");
+        assert!(!m.is_series);
     }
 }
