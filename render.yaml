@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: apex-tg-rust
+    runtime: docker
+    plan: free
+    healthCheckPath: /ping
+    envVars:
+      - key: TELEGRAM_API_ID
+        sync: false
+      - key: TELEGRAM_API_HASH
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_ALLOWED_CHAT_IDS
+        sync: false
+      - key: TMDB_API_KEY
+        sync: false
+      - key: APEX_WEBHOOK_SECRET
+        sync: false
+      - key: APEX_OPS_KEY
+        sync: false

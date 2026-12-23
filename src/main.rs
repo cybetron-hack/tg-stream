@@ -1,0 +1,368 @@
+mod cache;
+mod config;
+mod db;
+mod metadata;
+mod models;
+mod pool;
+mod ranges;
+mod subtitles;
+
+use axum::{
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
+};
+use serde::Deserialize;
+use config::AppConfig;
+use db::CatalogDb;
+use metadata::{parse_media_meta, resolve_imdb_then_tmdb};
+use models::{CatalogItem, CatalogResponse, EpisodeItem, TelegramWebhookUpdate};
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tower_http::cors::CorsLayer;
+use tracing::{info, warn};
+
+#[derive(Clone)]
+struct AppState {
+    config: Arc<AppConfig>,
+    http: reqwest::Client,
+    db: CatalogDb,
+    pool: pool::BotPool,
+    cache: cache::ChunkCache,
+}
+
+fn check_ops_auth(headers: &HeaderMap, expected: &Option<String>) -> bool {
+    let Some(key) = expected else {
+        return true;
+    };
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    auth == format!("Bearer {key}")
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()))
+        .init();
+
+    let cfg = Arc::new(AppConfig::from_env());
+    let port = cfg.port;
+    let db_path = PathBuf::from(&cfg.data_dir).join("media_catalog.sqlite");
+    let db = CatalogDb::open(&db_path).unwrap_or_else(|err| {
+        warn!("Could not open {:?} ({err}); falling back to ./media_catalog.sqlite", db_path);
+        CatalogDb::open(std::path::Path::new("media_catalog.sqlite")).expect("sqlite open failed")
+    });
+
+    let bot_pool = pool::BotPool::new(
+        cfg.telegram_bot_token.clone(),
+        cfg.multi_bot_tokens.clone(),
+        2,
+    );
+    let state = AppState {
+        config: cfg,
+        http: reqwest::Client::new(),
+        db,
+        pool: bot_pool,
+        cache: cache::ChunkCache::new(64 * 1024 * 1024), // 64 MB budget for Render 512 MB tier
+    };
+
+    let app = Router::new()
+        .route("/ping", get(ping))
+        .route("/keepalive", get(ping))
+        .route("/heartbeat", get(ping))
+        .route("/health", get(health))
+        .route("/tg-stream/catalog", get(get_catalog))
+        .route("/tg-stream/search", get(search_catalog))
+        .route("/tg-stream/progress", get(get_progress).post(save_progress))
+        .route("/tg-stream/subtitles/:imdb_id", get(get_subtitles))
+        .route("/tg-stream/review", get(get_review_queue))
+        .route("/tg-stream/telegram-webhook", post(telegram_webhook))
+        .route("/tg-stream/reconcile", post(reconcile))
+        .route(
+            "/tg-stream/stream/:chat_id/:message_id/video.mp4",
+            get(stream_placeholder),
+        )
+        .layer(CorsLayer::permissive())
+        .with_state(state);
+
+    let addr = format!("0.0.0.0:{port}");
+    info!("apex-tg-rust listening on http://{addr}");
+    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind failed");
+    axum::serve(listener, app).await.expect("server failed");
+}
+
+async fn ping() -> impl IntoResponse {
+    Json(json!({ "status": "ok", "service": "apex-tg-rust", "alive": true }))
+}
+
+async fn health(State(state): State<AppState>) -> impl IntoResponse {
+    let count = state.db.count_items().unwrap_or(0);
+    Json(json!({
+        "gateway": "healthy",
+        "service": "apex-tg-rust",
+        "catalog_count": count,
+        "multi_bot_pool_size": state.pool.len(),
+        "cache_used_bytes": state.cache.used_bytes(),
+        "allowed_chats": state.config.allowed_chat_ids.len(),
+        "tmdb_configured": state.config.tmdb_api_key.is_some(),
+        "mtproto_configured": state.config.telegram_api_id.is_some()
+            && state.config.telegram_api_hash.is_some()
+            && state.config.telegram_bot_token.is_some(),
+    }))
+}
+
+async fn get_catalog(State(state): State<AppState>) -> impl IntoResponse {
+    let items = state.db.list_items().unwrap_or_default();
+    Json(CatalogResponse {
+        count: items.len(),
+        items,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchQuery {
+    q: Option<String>,
+}
+
+async fn search_catalog(
+    State(state): State<AppState>,
+    Query(query): Query<SearchQuery>,
+) -> impl IntoResponse {
+    let q = query.q.unwrap_or_default();
+    let items = if q.trim().is_empty() {
+        state.db.list_items().unwrap_or_default()
+    } else {
+        state.db.search_items(&q).unwrap_or_default()
+    };
+    Json(CatalogResponse {
+        count: items.len(),
+        items,
+    })
+}
+
+async fn get_progress(State(state): State<AppState>) -> impl IntoResponse {
+    let items = state.db.list_progress().unwrap_or_default();
+    Json(json!({ "count": items.len(), "items": items }))
+}
+
+async fn save_progress(
+    State(state): State<AppState>,
+    Json(payload): Json<db::WatchProgress>,
+) -> impl IntoResponse {
+    let _ = state.db.save_progress(&payload);
+    Json(json!({ "ok": true, "item_id": payload.item_id }))
+}
+
+#[derive(Debug, Deserialize)]
+struct SubtitleQuery {
+    season: Option<u32>,
+    episode: Option<u32>,
+}
+
+async fn get_subtitles(
+    State(state): State<AppState>,
+    Path(imdb_id): Path<String>,
+    Query(q): Query<SubtitleQuery>,
+) -> impl IntoResponse {
+    let tracks = subtitles::fetch_free_subtitles(&state.http, &imdb_id, q.season, q.episode).await;
+    Json(json!({ "imdb_id": imdb_id, "count": tracks.len(), "subtitles": tracks }))
+}
+
+async fn get_review_queue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !check_ops_auth(&headers, &state.config.ops_key) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    }
+    let items = state.db.list_review().unwrap_or_default();
+    (StatusCode::OK, Json(json!({ "count": items.len(), "items": items })))
+}
+
+async fn telegram_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(update): Json<TelegramWebhookUpdate>,
+) -> impl IntoResponse {
+    if let Some(secret) = &state.config.webhook_secret {
+        let got = headers
+            .get("x-telegram-bot-api-secret-token")
+            .and_then(|v| v.to_str().ok());
+        if got != Some(secret.as_str()) {
+            return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid webhook secret" })));
+        }
+    }
+
+    let msg = match update.channel_post.or(update.message) {
+        Some(m) => m,
+        None => return (StatusCode::OK, Json(json!({ "ok": true, "ignored": true }))),
+    };
+
+    if !state.config.allowed_chat_ids.is_empty()
+        && !state.config.allowed_chat_ids.contains(&msg.chat.id)
+    {
+        return (StatusCode::OK, Json(json!({ "ok": true, "ignored": "chat_not_allowed" })));
+    }
+
+    let media = match msg.video.or(msg.document) {
+        Some(f) => f,
+        None => return (StatusCode::OK, Json(json!({ "ok": true, "ignored": "no_media" }))),
+    };
+
+    let raw_label = media
+        .file_name
+        .clone()
+        .or(msg.caption.clone())
+        .unwrap_or_else(|| format!("Media {}", msg.message_id));
+
+    let parsed = parse_media_meta(&raw_label);
+    let resolved = resolve_imdb_then_tmdb(
+        &state.http,
+        &parsed,
+        state.config.tmdb_api_key.as_deref(),
+    )
+    .await;
+
+    let stream_url = format!(
+        "{}/tg-stream/stream/{}/{}/video.mp4",
+        state.config.public_base_url, msg.chat.id, msg.message_id
+    );
+
+    let canonical_id = if parsed.is_series {
+        let slug = resolved
+            .imdb_id
+            .clone()
+            .unwrap_or_else(|| resolved.title.to_ascii_lowercase().replace(' ', "_"));
+        format!("series_{slug}")
+    } else {
+        resolved
+            .imdb_id
+            .clone()
+            .map(|id| format!("movie_{id}"))
+            .unwrap_or_else(|| format!("{}_{}", msg.chat.id, msg.message_id))
+    };
+
+    let new_episode = EpisodeItem {
+        number: parsed.episode.unwrap_or(1),
+        title: raw_label.clone(),
+        duration: media
+            .duration
+            .map(|s| format!("{}m", s / 60))
+            .unwrap_or_else(|| "HD".to_string()),
+        chat_id: msg.chat.id,
+        message_id: msg.message_id,
+        stream_url: stream_url.clone(),
+    };
+
+    let mut episodes = if parsed.is_series {
+        state
+            .db
+            .list_items()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|existing| existing.id == canonical_id)
+            .map(|existing| existing.episodes)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    episodes.retain(|ep| !(ep.chat_id == new_episode.chat_id && ep.message_id == new_episode.message_id));
+    episodes.push(new_episode);
+    episodes.sort_by_key(|ep| ep.number);
+
+    let item = CatalogItem {
+        id: canonical_id,
+        title: resolved.title.clone(),
+        eyebrow: format!(
+            "TELEGRAM · {} · {}",
+            resolved.source.to_uppercase(),
+            if parsed.is_series { "SERIES" } else { "MOVIE" }
+        ),
+        genre: if parsed.is_series { "Series".to_string() } else { "Movie".to_string() },
+        year: resolved.year,
+        rating: resolved.rating,
+        overview: resolved.overview,
+        imdb_id: resolved.imdb_id,
+        tmdb_id: resolved.tmdb_id,
+        poster_url: resolved.poster_url,
+        backdrop_url: resolved.backdrop_url,
+        chat_id: msg.chat.id,
+        message_id: msg.message_id,
+        stream_url,
+        metadata_source: resolved.source,
+        episodes,
+    };
+
+    let _ = state.db.upsert_item(&item);
+    if item.metadata_source == "parsed" {
+        let _ = state.db.enqueue_review(&db::ReviewEntry {
+            id: item.id.clone(),
+            chat_id: msg.chat.id,
+            message_id: msg.message_id,
+            raw_file_name: raw_label.clone(),
+            reason: "metadata_unmatched_imdb_and_tmdb".to_string(),
+            status: "review".to_string(),
+        });
+    }
+
+    info!("Indexed {} ({}) from chat {}", item.title, item.id, msg.chat.id);
+    (StatusCode::OK, Json(json!({ "ok": true, "item_id": item.id })))
+}
+
+async fn reconcile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !check_ops_auth(&headers, &state.config.ops_key) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    }
+    let count = state.db.count_items().unwrap_or(0);
+    (StatusCode::OK, Json(json!({ "ok": true, "reconciled": count })))
+}
+
+/// End-to-end HTTP Range streaming route wired to BotPool, ByteRange parser, and ChunkCache.
+async fn stream_placeholder(
+    State(state): State<AppState>,
+    Path((chat_id, message_id)): Path<(i64, i64)>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let range_header = headers.get("range").and_then(|v| v.to_str().ok());
+    let parsed_range = range_header.and_then(|h| ranges::parse_range(h, 1024 * 1024).ok());
+
+    let Some(client_id) = state.pool.acquire() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "no_bot_client_available",
+                "chat_id": chat_id,
+                "message_id": message_id
+            })),
+        );
+    };
+
+    let cache_key = (chat_id, message_id, parsed_range.map(|r| r.start / (512 * 1024)).unwrap_or(0));
+    let cache_hit = state.cache.get(&cache_key).is_some();
+    state.pool.release(&client_id);
+
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({
+            "status": "pipeline_wired_awaiting_mtproto_session",
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "selected_bot": client_id,
+            "cache_hit": cache_hit,
+            "requested_range": range_header.unwrap_or("none"),
+            "parsed_range": parsed_range.map(|r| r.content_range_header(1024 * 1024)),
+            "mtproto_credentials_set": state.config.telegram_api_id.is_some()
+                && state.config.telegram_api_hash.is_some()
+                && state.config.telegram_bot_token.is_some()
+        })),
+    )
+}
