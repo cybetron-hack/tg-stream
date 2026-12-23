@@ -3,6 +3,7 @@ mod config;
 mod db;
 mod metadata;
 mod models;
+mod pg;
 mod pool;
 mod ranges;
 mod subtitles;
@@ -30,6 +31,7 @@ struct AppState {
     config: Arc<AppConfig>,
     http: reqwest::Client,
     db: CatalogDb,
+    pg: Option<pg::PgCatalog>,
     pool: pool::BotPool,
     cache: cache::ChunkCache,
 }
@@ -64,10 +66,25 @@ async fn main() {
         cfg.multi_bot_tokens.clone(),
         2,
     );
+    let pg_client = match &cfg.database_url {
+        Some(url) => match pg::PgCatalog::connect(url).await {
+            Ok(p) => {
+                info!("Connected to Supabase Postgres via DATABASE_URL");
+                Some(p)
+            }
+            Err(err) => {
+                warn!("Postgres connect failed ({err}); falling back to SQLite");
+                None
+            }
+        },
+        None => None,
+    };
+
     let state = AppState {
         config: cfg,
         http: reqwest::Client::new(),
         db,
+        pg: pg_client,
         pool: bot_pool,
         cache: cache::ChunkCache::new(64 * 1024 * 1024), // 64 MB budget for Render 512 MB tier
     };
@@ -102,10 +119,14 @@ async fn ping() -> impl IntoResponse {
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    let count = state.db.count_items().unwrap_or(0);
+    let count = match &state.pg {
+        Some(pg) => pg.count_items().await,
+        None => state.db.count_items().unwrap_or(0),
+    };
     Json(json!({
         "gateway": "healthy",
         "service": "apex-tg-rust",
+        "database": if state.pg.is_some() { "supabase_postgres" } else { "sqlite" },
         "catalog_count": count,
         "multi_bot_pool_size": state.pool.len(),
         "cache_used_bytes": state.cache.used_bytes(),
@@ -118,7 +139,10 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn get_catalog(State(state): State<AppState>) -> impl IntoResponse {
-    let items = state.db.list_items().unwrap_or_default();
+    let items = match &state.pg {
+        Some(pg) => pg.list_items().await,
+        None => state.db.list_items().unwrap_or_default(),
+    };
     Json(CatalogResponse {
         count: items.len(),
         items,
@@ -135,10 +159,21 @@ async fn search_catalog(
     Query(query): Query<SearchQuery>,
 ) -> impl IntoResponse {
     let q = query.q.unwrap_or_default();
-    let items = if q.trim().is_empty() {
-        state.db.list_items().unwrap_or_default()
-    } else {
-        state.db.search_items(&q).unwrap_or_default()
+    let items = match &state.pg {
+        Some(pg) => {
+            if q.trim().is_empty() {
+                pg.list_items().await
+            } else {
+                pg.search_items(&q).await
+            }
+        }
+        None => {
+            if q.trim().is_empty() {
+                state.db.list_items().unwrap_or_default()
+            } else {
+                state.db.search_items(&q).unwrap_or_default()
+            }
+        }
     };
     Json(CatalogResponse {
         count: items.len(),
@@ -147,7 +182,10 @@ async fn search_catalog(
 }
 
 async fn get_progress(State(state): State<AppState>) -> impl IntoResponse {
-    let items = state.db.list_progress().unwrap_or_default();
+    let items = match &state.pg {
+        Some(pg) => pg.list_progress().await,
+        None => state.db.list_progress().unwrap_or_default(),
+    };
     Json(json!({ "count": items.len(), "items": items }))
 }
 
@@ -155,7 +193,11 @@ async fn save_progress(
     State(state): State<AppState>,
     Json(payload): Json<db::WatchProgress>,
 ) -> impl IntoResponse {
-    let _ = state.db.save_progress(&payload);
+    if let Some(pg) = &state.pg {
+        let _ = pg.save_progress(&payload).await;
+    } else {
+        let _ = state.db.save_progress(&payload);
+    }
     Json(json!({ "ok": true, "item_id": payload.item_id }))
 }
 
@@ -299,16 +341,32 @@ async fn telegram_webhook(
         episodes,
     };
 
-    let _ = state.db.upsert_item(&item);
-    if item.metadata_source == "parsed" {
-        let _ = state.db.enqueue_review(&db::ReviewEntry {
-            id: item.id.clone(),
-            chat_id: msg.chat.id,
-            message_id: msg.message_id,
-            raw_file_name: raw_label.clone(),
-            reason: "metadata_unmatched_imdb_and_tmdb".to_string(),
-            status: "review".to_string(),
-        });
+    if let Some(pg) = &state.pg {
+        let _ = pg.upsert_item(&item).await;
+        if item.metadata_source == "parsed" {
+            let _ = pg
+                .enqueue_review(&db::ReviewEntry {
+                    id: item.id.clone(),
+                    chat_id: msg.chat.id,
+                    message_id: msg.message_id,
+                    raw_file_name: raw_label.clone(),
+                    reason: "metadata_unmatched_imdb_and_tmdb".to_string(),
+                    status: "review".to_string(),
+                })
+                .await;
+        }
+    } else {
+        let _ = state.db.upsert_item(&item);
+        if item.metadata_source == "parsed" {
+            let _ = state.db.enqueue_review(&db::ReviewEntry {
+                id: item.id.clone(),
+                chat_id: msg.chat.id,
+                message_id: msg.message_id,
+                raw_file_name: raw_label.clone(),
+                reason: "metadata_unmatched_imdb_and_tmdb".to_string(),
+                status: "review".to_string(),
+            });
+        }
     }
 
     info!("Indexed {} ({}) from chat {}", item.title, item.id, msg.chat.id);

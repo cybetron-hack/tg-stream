@@ -1,0 +1,175 @@
+use crate::db::{ReviewEntry, WatchProgress};
+use crate::models::CatalogItem;
+use sqlx::{postgres::PgPoolOptions, PgPool, Row};
+
+/// Supabase / Postgres persistent catalog backing apex-tg-rust on Render.
+#[derive(Clone)]
+pub struct PgCatalog {
+    pool: PgPool,
+}
+
+impl PgCatalog {
+    pub async fn connect(database_url: &str) -> Result<Self, sqlx::Error> {
+        let pool = PgPoolOptions::new()
+            .max_connections(5)
+            .connect(database_url)
+            .await?;
+        Ok(Self { pool })
+    }
+
+    pub async fn upsert_item(&self, item: &CatalogItem) -> Result<(), sqlx::Error> {
+        let payload = serde_json::to_value(item).unwrap_or_default();
+        sqlx::query(
+            "INSERT INTO media_items (id, chat_id, message_id, title, payload_json, updated_at)
+             VALUES ($1, $2, $3, $4, $5, EXTRACT(EPOCH FROM NOW())::BIGINT)
+             ON CONFLICT(id) DO UPDATE SET
+               title = EXCLUDED.title,
+               payload_json = EXCLUDED.payload_json,
+               updated_at = EXCLUDED.updated_at",
+        )
+        .bind(&item.id)
+        .bind(item.chat_id)
+        .bind(item.message_id)
+        .bind(&item.title)
+        .bind(payload)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_items(&self) -> Vec<CatalogItem> {
+        let Ok(rows) = sqlx::query(
+            "SELECT payload_json FROM media_items ORDER BY updated_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        else {
+            return Vec::new();
+        };
+        rows.into_iter()
+            .filter_map(|r| {
+                let v: serde_json::Value = r.try_get("payload_json").ok()?;
+                serde_json::from_value::<CatalogItem>(v).ok()
+            })
+            .collect()
+    }
+
+    pub async fn count_items(&self) -> usize {
+        sqlx::query("SELECT COUNT(*)::BIGINT AS c FROM media_items")
+            .fetch_one(&self.pool)
+            .await
+            .ok()
+            .and_then(|r| r.try_get::<i64, _>("c").ok())
+            .unwrap_or(0)
+            .max(0) as usize
+    }
+
+    pub async fn search_items(&self, query: &str) -> Vec<CatalogItem> {
+        let pattern = format!("%{}%", query.trim().to_ascii_lowercase());
+        let Ok(rows) = sqlx::query(
+            "SELECT payload_json FROM media_items
+             WHERE LOWER(title) LIKE $1 OR LOWER(payload_json::TEXT) LIKE $1
+             ORDER BY updated_at DESC",
+        )
+        .bind(pattern)
+        .fetch_all(&self.pool)
+        .await
+        else {
+            return Vec::new();
+        };
+        rows.into_iter()
+            .filter_map(|r| {
+                let v: serde_json::Value = r.try_get("payload_json").ok()?;
+                serde_json::from_value::<CatalogItem>(v).ok()
+            })
+            .collect()
+    }
+
+    pub async fn enqueue_review(&self, entry: &ReviewEntry) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO review_queue (id, chat_id, message_id, raw_file_name, reason, status)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT(id) DO UPDATE SET
+               raw_file_name = EXCLUDED.raw_file_name,
+               reason = EXCLUDED.reason,
+               status = EXCLUDED.status",
+        )
+        .bind(&entry.id)
+        .bind(entry.chat_id)
+        .bind(entry.message_id)
+        .bind(&entry.raw_file_name)
+        .bind(&entry.reason)
+        .bind(&entry.status)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_review(&self) -> Vec<ReviewEntry> {
+        let Ok(rows) = sqlx::query(
+            "SELECT id, chat_id, message_id, raw_file_name, reason, status FROM review_queue",
+        )
+        .fetch_all(&self.pool)
+        .await
+        else {
+            return Vec::new();
+        };
+        rows.into_iter()
+            .filter_map(|r| {
+                Some(ReviewEntry {
+                    id: r.try_get("id").ok()?,
+                    chat_id: r.try_get("chat_id").ok()?,
+                    message_id: r.try_get("message_id").ok()?,
+                    raw_file_name: r.try_get("raw_file_name").ok()?,
+                    reason: r.try_get("reason").ok()?,
+                    status: r.try_get("status").ok()?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn save_progress(&self, p: &WatchProgress) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO watch_progress (item_id, episode_number, progress, position_ms, duration_ms, updated_at)
+             VALUES ($1, $2, $3, $4, $5, EXTRACT(EPOCH FROM NOW())::BIGINT)
+             ON CONFLICT(item_id) DO UPDATE SET
+               episode_number = EXCLUDED.episode_number,
+               progress = EXCLUDED.progress,
+               position_ms = EXCLUDED.position_ms,
+               duration_ms = EXCLUDED.duration_ms,
+               updated_at = EXCLUDED.updated_at",
+        )
+        .bind(&p.item_id)
+        .bind(p.episode_number as i32)
+        .bind(p.progress)
+        .bind(p.position_ms)
+        .bind(p.duration_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_progress(&self) -> Vec<WatchProgress> {
+        let Ok(rows) = sqlx::query(
+            "SELECT item_id, episode_number, progress, position_ms, duration_ms, updated_at
+             FROM watch_progress ORDER BY updated_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        else {
+            return Vec::new();
+        };
+        rows.into_iter()
+            .filter_map(|r| {
+                Some(WatchProgress {
+                    item_id: r.try_get("item_id").ok()?,
+                    episode_number: r.try_get::<i32, _>("episode_number").ok()?.max(1) as u32,
+                    progress: r.try_get("progress").ok()?,
+                    position_ms: r.try_get("position_ms").ok()?,
+                    duration_ms: r.try_get("duration_ms").ok()?,
+                    updated_at: r.try_get("updated_at").ok()?,
+                })
+            })
+            .collect()
+    }
+}
