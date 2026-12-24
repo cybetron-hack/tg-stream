@@ -433,15 +433,28 @@ async fn fetch_tmdb_fallback(
     year: Option<&str>,
     api_key: &str,
 ) -> Option<ResolvedMetadata> {
-    let mut url = format!(
-        "https://api.themoviedb.org/3/search/multi?api_key={}&query={}",
-        api_key,
-        title.replace(' ', "%20")
-    );
+    let is_bearer = api_key.trim().starts_with("eyJ");
+    let mut url = if is_bearer {
+        format!(
+            "https://api.themoviedb.org/3/search/multi?query={}",
+            title.replace(' ', "%20")
+        )
+    } else {
+        format!(
+            "https://api.themoviedb.org/3/search/multi?api_key={}&query={}",
+            api_key.trim(),
+            title.replace(' ', "%20")
+        )
+    };
     if let Some(y) = year {
         url.push_str(&format!("&year={y}"));
     }
-    let resp = client.get(&url).send().await.ok()?;
+    let req = if is_bearer {
+        client.get(&url).bearer_auth(api_key.trim())
+    } else {
+        client.get(&url)
+    };
+    let resp = req.send().await.ok()?;
     let json: serde_json::Value = resp.json().await.ok()?;
     let first = json.get("results")?.as_array()?.first()?;
     let tmdb_id = first.get("id").and_then(|v| v.as_u64());
