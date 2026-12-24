@@ -317,35 +317,57 @@ pub async fn resolve_imdb_then_tmdb(
 ) -> ResolvedMetadata {
     // 1. Primary: IMDb public suggestion endpoint (scored by title + year + type)
     if let Some(mut found) = fetch_imdb_suggestion(client, parsed).await {
-        // Enrich IMDb's match with TMDB's real plot overview / rating / backdrop / runtime / cast
+        // Enrich IMDb's match with TMDB using exact /find/{imdb_id} FIRST (prevents wrong-movie matches like "Hail Mary" -> "Project Hail Mary")
         if let Some(key) = tmdb_api_key {
-            let needs_overview = found.overview.trim().is_empty()
-                || found.overview.contains("Add TMDB_API_KEY")
-                || found.overview.contains("Streamed directly from your Telegram channel");
-            if needs_overview || found.cast.is_empty() || found.runtime.is_none() {
-                if let Some(tmdb) = fetch_tmdb_fallback(client, &found.title, Some(&found.year), key).await {
-                    if needs_overview && !tmdb.overview.trim().is_empty() {
-                        found.overview = tmdb.overview;
+            let mut matched_by_imdb = false;
+            if let Some(ref imdb_id) = found.imdb_id {
+                if let Some((tid, kind, tmdb_overview, tmdb_rating, tmdb_backdrop)) =
+                    find_tmdb_by_imdb_id(client, imdb_id, key).await
+                {
+                    matched_by_imdb = true;
+                    found.tmdb_id = Some(tid);
+                    if !tmdb_overview.trim().is_empty() {
+                        found.overview = tmdb_overview;
                     }
-                    if found.rating == "IMDb" || found.rating == "NR" || found.rating.is_empty() {
-                        found.rating = tmdb.rating;
+                    if !tmdb_rating.is_empty() && tmdb_rating != "NR" {
+                        found.rating = tmdb_rating;
                     }
-                    if found.tmdb_id.is_none() {
-                        found.tmdb_id = tmdb.tmdb_id;
+                    if tmdb_backdrop.is_some() {
+                        found.backdrop_url = tmdb_backdrop;
                     }
-                    if found.backdrop_url.is_none() {
-                        found.backdrop_url = tmdb.backdrop_url;
-                    }
+                    let (rt, cast_list) = fetch_tmdb_details_and_cast(client, &kind, tid, key).await;
+                    found.runtime = rt;
+                    found.cast = cast_list;
                 }
             }
-            if let Some(tid) = found.tmdb_id {
-                let kind = if parsed.is_series { "tv" } else { "movie" };
-                let (rt, cast_list) = fetch_tmdb_details_and_cast(client, kind, tid, key).await;
-                if found.runtime.is_none() {
-                    found.runtime = rt;
+
+            if !matched_by_imdb {
+                let needs_overview = found.overview.trim().is_empty()
+                    || found.overview.contains("Add TMDB_API_KEY")
+                    || found.overview.contains("Streamed directly from your Telegram channel");
+                if needs_overview || found.cast.is_empty() || found.runtime.is_none() {
+                    if let Some(tmdb) = fetch_tmdb_fallback(client, &found.title, Some(&found.year), key, parsed.is_series, parsed.language.as_deref()).await {
+                        if needs_overview && !tmdb.overview.trim().is_empty() {
+                            found.overview = tmdb.overview;
+                        }
+                        if found.rating == "IMDb" || found.rating == "NR" || found.rating.is_empty() {
+                            found.rating = tmdb.rating;
+                        }
+                        found.tmdb_id = tmdb.tmdb_id;
+                        if found.backdrop_url.is_none() {
+                            found.backdrop_url = tmdb.backdrop_url;
+                        }
+                    }
                 }
-                if found.cast.is_empty() && !cast_list.is_empty() {
-                    found.cast = cast_list;
+                if let Some(tid) = found.tmdb_id {
+                    let kind = if parsed.is_series { "tv" } else { "movie" };
+                    let (rt, cast_list) = fetch_tmdb_details_and_cast(client, kind, tid, key).await;
+                    if found.runtime.is_none() {
+                        found.runtime = rt;
+                    }
+                    if found.cast.is_empty() && !cast_list.is_empty() {
+                        found.cast = cast_list;
+                    }
                 }
             }
         }
@@ -354,7 +376,7 @@ pub async fn resolve_imdb_then_tmdb(
 
     // 2. Fallback: TMDB v3 API if key is configured
     if let Some(key) = tmdb_api_key {
-        if let Some(found) = fetch_tmdb_fallback(client, &parsed.title, parsed.year.as_deref(), key).await {
+        if let Some(found) = fetch_tmdb_fallback(client, &parsed.title, parsed.year.as_deref(), key, parsed.is_series, parsed.language.as_deref()).await {
             return found;
         }
     }
@@ -465,11 +487,58 @@ async fn fetch_imdb_suggestion(
     })
 }
 
+async fn find_tmdb_by_imdb_id(
+    client: &reqwest::Client,
+    imdb_id: &str,
+    api_key: &str,
+) -> Option<(u64, String, String, String, Option<String>)> {
+    let is_bearer = api_key.trim().starts_with("eyJ");
+    let url = if is_bearer {
+        format!("https://api.themoviedb.org/3/find/{imdb_id}?external_source=imdb_id")
+    } else {
+        format!(
+            "https://api.themoviedb.org/3/find/{imdb_id}?api_key={}&external_source=imdb_id",
+            api_key.trim()
+        )
+    };
+    let req = if is_bearer {
+        client.get(&url).bearer_auth(api_key.trim())
+    } else {
+        client.get(&url)
+    };
+    let resp = req.send().await.ok()?;
+    let json: serde_json::Value = resp.json().await.ok()?;
+
+    let (entry, kind) = if let Some(m) = json.get("movie_results").and_then(|v| v.as_array()).and_then(|a| a.first()) {
+        (m, "movie".to_string())
+    } else if let Some(t) = json.get("tv_results").and_then(|v| v.as_array()).and_then(|a| a.first()) {
+        (t, "tv".to_string())
+    } else {
+        return None;
+    };
+
+    let tmdb_id = entry.get("id").and_then(|v| v.as_u64())?;
+    let overview = entry.get("overview").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let rating = entry
+        .get("vote_average")
+        .and_then(|v| v.as_f64())
+        .filter(|r| *r > 0.0)
+        .map(|r| format!("{r:.1}"))
+        .unwrap_or_default();
+    let backdrop = entry
+        .get("backdrop_path")
+        .and_then(|v| v.as_str())
+        .map(|p| format!("https://image.tmdb.org/t/p/w1280{p}"));
+    Some((tmdb_id, kind, overview, rating, backdrop))
+}
+
 async fn fetch_tmdb_fallback(
     client: &reqwest::Client,
     title: &str,
     year: Option<&str>,
     api_key: &str,
+    is_series: bool,
+    language: Option<&str>,
 ) -> Option<ResolvedMetadata> {
     let is_bearer = api_key.trim().starts_with("eyJ");
     let mut url = if is_bearer {
@@ -494,7 +563,60 @@ async fn fetch_tmdb_fallback(
     };
     let resp = req.send().await.ok()?;
     let json: serde_json::Value = resp.json().await.ok()?;
-    let first = json.get("results")?.as_array()?.first()?;
+    let results = json.get("results")?.as_array()?;
+    let target_title = title.trim().to_ascii_lowercase();
+    let expected_type = if is_series { "tv" } else { "movie" };
+    let target_lang = language.map(|l| l.to_ascii_lowercase());
+
+    // Score every candidate strictly by exact title, media_type, year, and language
+    let first = results
+        .iter()
+        .filter(|item| {
+            let mt = item.get("media_type").and_then(|v| v.as_str()).unwrap_or("");
+            mt == "movie" || mt == "tv"
+        })
+        .max_by_key(|item| {
+            let mut score: i32 = 0;
+            let mt = item.get("media_type").and_then(|v| v.as_str()).unwrap_or("");
+            if mt == expected_type {
+                score += 40;
+            }
+            let cand_title = item
+                .get("title")
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if cand_title == target_title {
+                score += 100;
+            } else if cand_title.contains(&target_title) {
+                score += 15;
+            }
+            if let Some(y) = year {
+                let ry = item
+                    .get("release_date")
+                    .or_else(|| item.get("first_air_date"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.get(..4))
+                    .unwrap_or("");
+                if ry == y {
+                    score += 35;
+                }
+            }
+            if let Some(ref lang) = target_lang {
+                let ol = item.get("original_language").and_then(|v| v.as_str()).unwrap_or("");
+                if (lang.contains("malayalam") && ol == "ml")
+                    || (lang.contains("tamil") && ol == "ta")
+                    || (lang.contains("hindi") && ol == "hi")
+                    || (lang.contains("telugu") && ol == "te")
+                    || (lang.contains("english") && ol == "en")
+                {
+                    score += 60;
+                }
+            }
+            score
+        })?;
     let tmdb_id = first.get("id").and_then(|v| v.as_u64());
     let resolved_title = first
         .get("title")

@@ -413,16 +413,19 @@ async fn enrich_history(State(state): State<AppState>) -> impl IntoResponse {
     let mut enriched = 0usize;
 
     for mut item in items {
-        let needs_enrich = item.overview.trim().is_empty()
-            || item.overview.contains("Add TMDB_API_KEY")
-            || item.overview.contains("Streamed directly from your Telegram channel")
-            || item.cast.is_empty()
-            || item.runtime.is_none();
-        if !needs_enrich {
-            continue;
+        let mut parsed = parse_media_meta(&item.title);
+        if parsed.imdb_id.is_none() {
+            parsed.imdb_id = item.imdb_id.clone();
         }
-
-        let parsed = parse_media_meta(&item.title);
+        if parsed.year.is_none() && !item.year.is_empty() && item.year != "—" {
+            parsed.year = Some(item.year.clone());
+        }
+        if parsed.language.is_none() {
+            parsed.language = item.language.clone();
+        }
+        if item.genre.eq_ignore_ascii_case("Series") || item.episodes.len() > 1 {
+            parsed.is_series = true;
+        }
         let resolved = resolve_imdb_then_tmdb(&state.http, &parsed, tmdb_key).await;
 
         let mut updated = false;
@@ -436,6 +439,10 @@ async fn enrich_history(State(state): State<AppState>) -> impl IntoResponse {
         }
         if resolved.runtime.is_some() {
             item.runtime = resolved.runtime;
+            updated = true;
+        }
+        if resolved.tmdb_id.is_some() {
+            item.tmdb_id = resolved.tmdb_id;
             updated = true;
         }
         if updated {
