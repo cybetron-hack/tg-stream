@@ -309,12 +309,40 @@ pub struct ResolvedMetadata {
     pub source: String,
 }
 
-/// IMDb-first -> TMDB fallback metadata resolver.
+/// Title + Year + Language resolver:
+/// - When a non-English/regional language is known, query TMDB FIRST (prevents English IMDb collisions).
+/// - Otherwise IMDb-first -> TMDB enrich/fallback with hard +-1 year filtering.
 pub async fn resolve_imdb_then_tmdb(
     client: &reqwest::Client,
     parsed: &ParsedMediaMeta,
     tmdb_api_key: Option<&str>,
 ) -> ResolvedMetadata {
+    // 0. Regional / explicit language: TMDB-first using Title + Year + Language
+    if let Some(key) = tmdb_api_key {
+        if let Some(ref lang) = parsed.language {
+            if !lang.to_ascii_lowercase().contains("english") {
+                if let Some(mut tmdb) = fetch_tmdb_fallback(
+                    client,
+                    &parsed.title,
+                    parsed.year.as_deref(),
+                    key,
+                    parsed.is_series,
+                    Some(lang),
+                )
+                .await
+                {
+                    if let Some(tid) = tmdb.tmdb_id {
+                        let kind = if parsed.is_series { "tv" } else { "movie" };
+                        let (rt, cast_list) = fetch_tmdb_details_and_cast(client, kind, tid, key).await;
+                        tmdb.runtime = rt;
+                        tmdb.cast = cast_list;
+                    }
+                    return tmdb;
+                }
+            }
+        }
+    }
+
     // 1. Primary: IMDb public suggestion endpoint (scored by title + year + type)
     if let Some(mut found) = fetch_imdb_suggestion(client, parsed).await {
         // Enrich IMDb's match with TMDB using exact /find/{imdb_id} FIRST (prevents wrong-movie matches like "Hail Mary" -> "Project Hail Mary")
@@ -568,12 +596,29 @@ async fn fetch_tmdb_fallback(
     let expected_type = if is_series { "tv" } else { "movie" };
     let target_lang = language.map(|l| l.to_ascii_lowercase());
 
-    // Score every candidate strictly by exact title, media_type, year, and language
+    // Hard +-1 year filter when year is known so a 2026 movie never matches a 2004 release
+    let parsed_year_num = year.and_then(|y| y.parse::<i32>().ok());
     let first = results
         .iter()
         .filter(|item| {
             let mt = item.get("media_type").and_then(|v| v.as_str()).unwrap_or("");
-            mt == "movie" || mt == "tv"
+            if mt != "movie" && mt != "tv" {
+                return false;
+            }
+            if let Some(py) = parsed_year_num {
+                let ry = item
+                    .get("release_date")
+                    .or_else(|| item.get("first_air_date"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.get(..4))
+                    .and_then(|s| s.parse::<i32>().ok());
+                if let Some(ry_num) = ry {
+                    if (ry_num - py).abs() > 1 {
+                        return false;
+                    }
+                }
+            }
+            true
         })
         .max_by_key(|item| {
             let mut score: i32 = 0;
