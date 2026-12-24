@@ -16,11 +16,15 @@ use tracing::{info, warn};
 
 const CHUNK_SIZE: u64 = 512 * 1024; // 512 KiB (Telegram MTProto max chunk size)
 
+type MediaCacheKey = (String, i64, i64); // (client_id, chat_id, message_id)
+type MediaCacheVal = (grammers_client::types::Media, u64);
+
 /// Lazily-initialized multi-bot Telegram MTProto client pool for zero-disk
 /// chunk streaming with HTTP 206 Partial Content, LRU cache, and failover.
 #[derive(Clone)]
 pub struct MtprotoStreamer {
     clients: Arc<OnceCell<HashMap<String, Client>>>,
+    media_cache: Arc<tokio::sync::RwLock<HashMap<MediaCacheKey, MediaCacheVal>>>,
     config: Arc<AppConfig>,
 }
 
@@ -28,6 +32,7 @@ impl MtprotoStreamer {
     pub fn new(config: Arc<AppConfig>) -> Self {
         Self {
             clients: Arc::new(OnceCell::new()),
+            media_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             config,
         }
     }
@@ -140,47 +145,62 @@ impl MtprotoStreamer {
             }
         };
 
-        // Resolve public channel username (bots cannot call getDialogs over MTProto)
-        let username = std::env::var("TELEGRAM_CHANNEL_USERNAME")
-            .unwrap_or_else(|_| "jellyfinx".to_string());
-        let username = username.trim().trim_start_matches('@');
-
-        let target_chat = match client.resolve_username(username).await {
-            Ok(Some(chat)) => Some(chat),
-            Ok(None) => None,
-            Err(err) => {
-                warn!("resolve_username({username}) failed on [{client_id}]: {err}");
-                None
-            }
+        // Fast path: check cached (Media, total_size) so Range probes skip MTProto RPCs
+        let meta_key = (client_id.clone(), chat_id, message_id);
+        let cached_media = {
+            let guard = self.media_cache.read().await;
+            guard.get(&meta_key).cloned()
         };
 
-        let Some(chat) = target_chat else {
-            pool.release(&client_id);
-            return (StatusCode::NOT_FOUND, "Channel not found via resolve_username").into_response();
-        };
+        let (media, total_size) = if let Some(hit) = cached_media {
+            hit
+        } else {
+            // Resolve public channel username (bots cannot call getDialogs over MTProto)
+            let username = std::env::var("TELEGRAM_CHANNEL_USERNAME")
+                .unwrap_or_else(|_| "jellyfinx".to_string());
+            let username = username.trim().trim_start_matches('@');
 
-        let messages = match client.get_messages_by_id(&chat, &[message_id as i32]).await {
-            Ok(m) => m,
-            Err(err) => {
-                warn!("get_messages_by_id failed on [{client_id}]: {err}");
+            let target_chat = match client.resolve_username(username).await {
+                Ok(Some(chat)) => Some(chat),
+                Ok(None) => None,
+                Err(err) => {
+                    warn!("resolve_username({username}) failed on [{client_id}]: {err}");
+                    None
+                }
+            };
+
+            let Some(chat) = target_chat else {
                 pool.release(&client_id);
-                return (StatusCode::BAD_GATEWAY, "Failed to fetch Telegram message").into_response();
-            }
-        };
+                return (StatusCode::NOT_FOUND, "Channel not found via resolve_username").into_response();
+            };
 
-        let Some(Some(msg)) = messages.into_iter().next() else {
-            pool.release(&client_id);
-            return (StatusCode::NOT_FOUND, "Message not found").into_response();
-        };
+            let messages = match client.get_messages_by_id(&chat, &[message_id as i32]).await {
+                Ok(m) => m,
+                Err(err) => {
+                    warn!("get_messages_by_id failed on [{client_id}]: {err}");
+                    pool.release(&client_id);
+                    return (StatusCode::BAD_GATEWAY, "Failed to fetch Telegram message").into_response();
+                }
+            };
 
-        let Some(media) = msg.media() else {
-            pool.release(&client_id);
-            return (StatusCode::NOT_FOUND, "Message has no media").into_response();
-        };
+            let Some(Some(msg)) = messages.into_iter().next() else {
+                pool.release(&client_id);
+                return (StatusCode::NOT_FOUND, "Message not found").into_response();
+            };
 
-        let total_size = match &media {
-            grammers_client::types::Media::Document(doc) => doc.size() as u64,
-            _ => 0,
+            let Some(media) = msg.media() else {
+                pool.release(&client_id);
+                return (StatusCode::NOT_FOUND, "Message has no media").into_response();
+            };
+
+            let size = match &media {
+                grammers_client::types::Media::Document(doc) => doc.size() as u64,
+                _ => 0,
+            };
+
+            let mut guard = self.media_cache.write().await;
+            guard.insert(meta_key, (media.clone(), size));
+            (media, size)
         };
         let downloadable = Downloadable::Media(media);
 
