@@ -178,8 +178,11 @@ impl MtprotoStreamer {
             return (StatusCode::NOT_FOUND, "Message has no media").into_response();
         };
 
+        let total_size = match &media {
+            grammers_client::types::Media::Document(doc) => doc.size() as u64,
+            _ => 0,
+        };
         let downloadable = Downloadable::Media(media);
-        let total_size = downloadable.size().unwrap_or(0) as u64;
 
         let (status, start, end, content_range) = match (range_header, total_size) {
             (Some(hdr), size) if size > 0 => match parse_range(hdr, size) {
