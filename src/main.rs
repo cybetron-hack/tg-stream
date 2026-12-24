@@ -495,6 +495,7 @@ async fn reindex_status() -> impl IntoResponse {
 struct ReindexQuery {
     start_id: Option<i32>,
     end_id: Option<i32>,
+    wipe: Option<bool>,
 }
 
 /// Scans @jellyfinx in 100-message MTProto batches in the background with
@@ -515,8 +516,15 @@ async fn start_reindex(
 
     let start_id = q.start_id.unwrap_or(1).max(1);
     let end_id = q.end_id.unwrap_or(2000).max(start_id);
+    let should_wipe = q.wipe.unwrap_or(false);
 
     tokio::spawn(async move {
+        if should_wipe {
+            if let Some(pg) = &state.pg {
+                let _ = pg.clear_items().await;
+                info!("Wiped media_items table in Supabase before clean reindex");
+            }
+        }
         let clients = state.mtproto.get_clients().await;
         let Some(client) = clients.values().next().cloned() else {
             REINDEX_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);

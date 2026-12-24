@@ -54,6 +54,11 @@ impl PgCatalog {
             .collect()
     }
 
+    pub async fn clear_items(&self) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM media_items").execute(&self.pool).await?;
+        Ok(())
+    }
+
     pub async fn count_items(&self) -> usize {
         sqlx::query("SELECT COUNT(*)::BIGINT AS c FROM media_items")
             .fetch_one(&self.pool)
