@@ -555,16 +555,24 @@ async fn start_reindex(
                 {
                     continue;
                 }
+                let caption_text = msg.text();
                 let raw_label = if !name.is_empty() {
                     name.to_string()
                 } else {
-                    msg.text().to_string()
+                    caption_text.to_string()
                 };
                 if raw_label.trim().is_empty() {
                     continue;
                 }
 
-                let parsed = parse_media_meta(&raw_label);
+                let mut parsed = parse_media_meta(&raw_label);
+                // Extract language from combined filename + caption (captions often carry "🔊 Malayalam" / "🎧 Audio: English")
+                if parsed.language.is_none() && !caption_text.is_empty() {
+                    let cap_parsed = parse_media_meta(caption_text);
+                    if cap_parsed.language.is_some() {
+                        parsed.language = cap_parsed.language;
+                    }
+                }
                 let resolved = resolve_imdb_then_tmdb(
                     &state.http,
                     &parsed,
