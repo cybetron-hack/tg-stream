@@ -108,6 +108,7 @@ async fn main() {
         .route("/tg-stream/enrich", post(enrich_history))
         .route("/tg-stream/reindex", post(start_reindex))
         .route("/tg-stream/reindex/status", get(reindex_status))
+        .route("/tg-stream/filenames", get(list_filenames))
         .route("/tg-stream/trailer/:kind/:tmdb_id", get(get_trailer))
         .route(
             "/tg-stream/stream/:chat_id/:message_id/video.mp4",
@@ -660,6 +661,63 @@ async fn start_reindex(
         StatusCode::ACCEPTED,
         Json(json!({ "ok": true, "status": "started", "range": [start_id, end_id] })),
     )
+}
+
+/// Read-only helper returning raw doc.name() + caption from @jellyfinx to analyze filename patterns.
+async fn list_filenames(
+    State(state): State<AppState>,
+    Query(q): Query<ReindexQuery>,
+) -> impl IntoResponse {
+    let start_id = q.start_id.unwrap_or(1).max(1);
+    let end_id = q.end_id.unwrap_or(500).max(start_id).min(start_id + 1999);
+    let clients = state.mtproto.get_clients().await;
+    let Some(client) = clients.values().next().cloned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "MTProto unavailable" })),
+        );
+    };
+    let username = std::env::var("TELEGRAM_CHANNEL_USERNAME")
+        .unwrap_or_else(|_| "jellyfinx".to_string());
+    let username = username.trim().trim_start_matches('@');
+    let Ok(Some(chat)) = client.resolve_username(username).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Channel not found" })),
+        );
+    };
+
+    let mut files = Vec::new();
+    let mut batch_start = start_id;
+    while batch_start <= end_id {
+        let batch_end = (batch_start + 99).min(end_id);
+        let ids: Vec<i32> = (batch_start..=batch_end).collect();
+        batch_start = batch_end + 1;
+        let Ok(messages) = client.get_messages_by_id(&chat, &ids).await else {
+            continue;
+        };
+        for msg in messages.into_iter().flatten() {
+            let Some(grammers_client::types::Media::Document(doc)) = msg.media() else {
+                continue;
+            };
+            let mime = doc.mime_type().unwrap_or("");
+            let name = doc.name();
+            if !mime.starts_with("video/")
+                && !name.ends_with(".mkv")
+                && !name.ends_with(".mp4")
+                && !name.ends_with(".avi")
+            {
+                continue;
+            }
+            files.push(json!({
+                "id": msg.id(),
+                "name": name,
+                "caption": msg.text(),
+                "size_mb": (doc.size() as f64) / (1024.0 * 1024.0),
+            }));
+        }
+    }
+    (StatusCode::OK, Json(json!({ "ok": true, "count": files.len(), "files": files })))
 }
 
 async fn reconcile(
