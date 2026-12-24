@@ -291,6 +291,7 @@ async fn telegram_webhook(
     };
 
     let new_episode = EpisodeItem {
+        season: parsed.season.unwrap_or(1),
         number: parsed.episode.unwrap_or(1),
         title: raw_label.clone(),
         duration: media
@@ -302,11 +303,12 @@ async fn telegram_webhook(
         stream_url: stream_url.clone(),
     };
 
+    let existing_items = match &state.pg {
+        Some(pg) => pg.list_items().await,
+        None => state.db.list_items().unwrap_or_default(),
+    };
     let mut episodes = if parsed.is_series {
-        state
-            .db
-            .list_items()
-            .unwrap_or_default()
+        existing_items
             .into_iter()
             .find(|existing| existing.id == canonical_id)
             .map(|existing| existing.episodes)
@@ -316,7 +318,7 @@ async fn telegram_webhook(
     };
     episodes.retain(|ep| !(ep.chat_id == new_episode.chat_id && ep.message_id == new_episode.message_id));
     episodes.push(new_episode);
-    episodes.sort_by_key(|ep| ep.number);
+    episodes.sort_by_key(|ep| (ep.season, ep.number));
 
     let item = CatalogItem {
         id: canonical_id,
@@ -330,6 +332,7 @@ async fn telegram_webhook(
         year: resolved.year,
         rating: resolved.rating,
         overview: resolved.overview,
+        language: parsed.language.clone(),
         imdb_id: resolved.imdb_id,
         tmdb_id: resolved.tmdb_id,
         poster_url: resolved.poster_url,

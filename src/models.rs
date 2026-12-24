@@ -1,7 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+fn default_season() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpisodeItem {
+    #[serde(default = "default_season")]
+    pub season: u32,
     pub number: u32,
     pub title: String,
     pub duration: String,
@@ -19,6 +25,8 @@ pub struct CatalogItem {
     pub year: String,
     pub rating: String,
     pub overview: String,
+    #[serde(default)]
+    pub language: Option<String>,
     pub imdb_id: Option<String>,
     pub tmdb_id: Option<u64>,
     pub poster_url: Option<String>,
