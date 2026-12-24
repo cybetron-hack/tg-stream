@@ -391,42 +391,19 @@ async fn reconcile(
     (StatusCode::OK, Json(json!({ "ok": true, "reconciled": count })))
 }
 
-/// End-to-end HTTP Range streaming route wired to BotPool, ByteRange parser, ChunkCache, and MtprotoStreamer.
+/// Live zero-disk MTProto video streaming route.
 async fn stream_placeholder(
     State(state): State<AppState>,
     Path((chat_id, message_id)): Path<(i64, i64)>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    let range_header = headers.get("range").and_then(|v| v.to_str().ok());
-    let parsed_range = range_header.and_then(|h| ranges::parse_range(h, 1024 * 1024).ok());
-
+) -> axum::response::Response {
     let Some(client_id) = state.pool.acquire() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": "no_bot_client_available",
-                "chat_id": chat_id,
-                "message_id": message_id
-            })),
-        );
+            Json(json!({ "error": "no_bot_client_available" })),
+        )
+            .into_response();
     };
-
-    let mtproto_ready = state.mtproto.get_client().await.is_some();
-    let cache_key = (chat_id, message_id, parsed_range.map(|r| r.start / (512 * 1024)).unwrap_or(0));
-    let cache_hit = state.cache.get(&cache_key).is_some();
+    let resp = state.mtproto.stream_video(chat_id, message_id).await;
     state.pool.release(&client_id);
-
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(json!({
-            "status": if mtproto_ready { "mtproto_connected_ready_for_chunk_fetch" } else { "mtproto_init_failed_check_credentials" },
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "selected_bot": client_id,
-            "mtproto_ready": mtproto_ready,
-            "cache_hit": cache_hit,
-            "requested_range": range_header.unwrap_or("none"),
-            "parsed_range": parsed_range.map(|r| r.content_range_header(1024 * 1024))
-        })),
-    )
+    resp
 }

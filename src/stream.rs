@@ -1,6 +1,11 @@
 use crate::config::AppConfig;
+use axum::body::Body;
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use grammers_client::types::Downloadable;
 use grammers_client::{Client, Config as GrammersConfig, InitParams};
 use grammers_session::Session;
+use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 use tracing::{info, warn};
@@ -68,5 +73,64 @@ impl MtprotoStreamer {
             .await;
 
         cell.clone()
+    }
+
+    /// Streams raw video bytes directly from Telegram MTProto to HTTP client with zero disk writes.
+    pub async fn stream_video(&self, chat_id: i64, message_id: i64) -> Response {
+        let Some(client) = self.get_client().await else {
+            return (StatusCode::SERVICE_UNAVAILABLE, "MTProto client unavailable").into_response();
+        };
+
+        // Locate chat in bot dialogs by numeric ID
+        let mut target_chat = None;
+        let mut dialogs = client.iter_dialogs();
+        while let Ok(Some(dialog)) = dialogs.next().await {
+            let cid = dialog.chat().id();
+            if cid == chat_id || format!("-100{cid}") == chat_id.to_string() {
+                target_chat = Some(dialog.chat().clone());
+                break;
+            }
+        }
+
+        let Some(chat) = target_chat else {
+            return (StatusCode::NOT_FOUND, "Chat not found in bot dialogs").into_response();
+        };
+
+        let messages = match client.get_messages_by_id(&chat, &[message_id as i32]).await {
+            Ok(m) => m,
+            Err(err) => {
+                warn!("get_messages_by_id failed: {err}");
+                return (StatusCode::BAD_GATEWAY, "Failed to fetch Telegram message").into_response();
+            }
+        };
+
+        let Some(Some(msg)) = messages.into_iter().next() else {
+            return (StatusCode::NOT_FOUND, "Message not found").into_response();
+        };
+
+        let Some(media) = msg.media() else {
+            return (StatusCode::NOT_FOUND, "Message has no media").into_response();
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, Infallible>>(8);
+        tokio::spawn(async move {
+            let mut download = client.iter_download(&Downloadable::Media(media));
+            while let Ok(Some(chunk)) = download.next().await {
+                if tx.send(Ok(chunk)).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let stream = futures_util::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|item| (item, rx))
+        });
+
+        let mut resp = Response::new(Body::from_stream(stream));
+        *resp.status_mut() = StatusCode::OK;
+        let headers = resp.headers_mut();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        resp
     }
 }
