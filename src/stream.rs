@@ -81,19 +81,22 @@ impl MtprotoStreamer {
             return (StatusCode::SERVICE_UNAVAILABLE, "MTProto client unavailable").into_response();
         };
 
-        // Locate chat in bot dialogs by numeric ID
-        let mut target_chat = None;
-        let mut dialogs = client.iter_dialogs();
-        while let Ok(Some(dialog)) = dialogs.next().await {
-            let cid = dialog.chat().id();
-            if cid == chat_id || format!("-100{cid}") == chat_id.to_string() {
-                target_chat = Some(dialog.chat().clone());
-                break;
+        // Resolve public channel username (bots cannot call getDialogs over MTProto)
+        let username = std::env::var("TELEGRAM_CHANNEL_USERNAME")
+            .unwrap_or_else(|_| "jellyfinx".to_string());
+        let username = username.trim().trim_start_matches('@');
+
+        let target_chat = match client.resolve_username(username).await {
+            Ok(Some(chat)) => Some(chat),
+            Ok(None) => None,
+            Err(err) => {
+                warn!("resolve_username({username}) failed: {err}");
+                None
             }
-        }
+        };
 
         let Some(chat) = target_chat else {
-            return (StatusCode::NOT_FOUND, "Chat not found in bot dialogs").into_response();
+            return (StatusCode::NOT_FOUND, "Channel not found via resolve_username").into_response();
         };
 
         let messages = match client.get_messages_by_id(&chat, &[message_id as i32]).await {
