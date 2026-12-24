@@ -267,7 +267,18 @@ async fn fetch_imdb_suggestion(
     );
     let resp = client.get(&url).send().await.ok()?;
     let json: serde_json::Value = resp.json().await.ok()?;
-    let first = json.get("d")?.as_array()?.first()?;
+    // Strictly select real titles (IMDb ID starts with "tt"), skipping lists/people like "Best Of"
+    let first = json
+        .get("d")?
+        .as_array()?
+        .iter()
+        .find(|entry| {
+            entry
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|id| id.starts_with("tt"))
+                .unwrap_or(false)
+        })?;
     let id = first.get("id")?.as_str()?.to_string();
     let l = first.get("l")?.as_str()?.to_string();
     let y = first
