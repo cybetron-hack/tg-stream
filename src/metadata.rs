@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub struct ParsedMediaMeta {
     pub title: String,
     pub year: Option<String>,
+    pub language: Option<String>,
     pub imdb_id: Option<String>,
     pub season: Option<u32>,
     pub episode: Option<u32>,
@@ -60,8 +61,25 @@ pub fn parse_media_meta(raw_name: &str) -> ParsedMediaMeta {
         .collect();
     let mut title_tokens: Vec<String> = Vec::new();
     let mut year: Option<String> = None;
+    let mut language: Option<String> = None;
     let mut season: Option<u32> = None;
     let mut episode: Option<u32> = None;
+
+    for tok in &tokens {
+        let lower = tok
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase();
+        if language.is_none() && is_language_token(&lower) {
+            language = Some(lower.clone());
+        }
+        if year.is_none() && lower.len() == 4 && lower.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(y) = lower.parse::<u32>() {
+                if (1900..=2099).contains(&y) {
+                    year = Some(lower);
+                }
+            }
+        }
+    }
 
     for tok in tokens {
         let lower = tok
@@ -75,7 +93,6 @@ pub fn parse_media_meta(raw_name: &str) -> ParsedMediaMeta {
         if lower.len() == 4 && lower.chars().all(|c| c.is_ascii_digit()) {
             if let Ok(y) = lower.parse::<u32>() {
                 if (1900..=2099).contains(&y) {
-                    year = Some(lower);
                     break;
                 }
             }
@@ -105,11 +122,19 @@ pub fn parse_media_meta(raw_name: &str) -> ParsedMediaMeta {
     ParsedMediaMeta {
         title,
         year,
+        language,
         imdb_id,
         season,
         episode,
         is_series: season.is_some() && episode.is_some(),
     }
+}
+
+fn is_language_token(lower: &str) -> bool {
+    matches!(
+        lower,
+        "malayalam" | "hindi" | "tamil" | "telugu" | "kannada" | "english" | "bengali" | "marathi" | "punjabi"
+    )
 }
 
 fn strip_delimited(input: &str, open: char, close: char) -> String {
@@ -225,8 +250,8 @@ pub async fn resolve_imdb_then_tmdb(
     parsed: &ParsedMediaMeta,
     tmdb_api_key: Option<&str>,
 ) -> ResolvedMetadata {
-    // 1. Primary: IMDb public suggestion endpoint (fast, zero API key required)
-    if let Some(found) = fetch_imdb_suggestion(client, &parsed.title, parsed.imdb_id.as_deref()).await {
+    // 1. Primary: IMDb public suggestion endpoint (scored by title + year + type)
+    if let Some(found) = fetch_imdb_suggestion(client, parsed).await {
         return found;
     }
 
@@ -252,14 +277,17 @@ pub async fn resolve_imdb_then_tmdb(
 
 async fn fetch_imdb_suggestion(
     client: &reqwest::Client,
-    title: &str,
-    imdb_id: Option<&str>,
+    parsed: &ParsedMediaMeta,
 ) -> Option<ResolvedMetadata> {
-    let query = imdb_id.unwrap_or(title).trim().to_ascii_lowercase();
-    if query.is_empty() {
+    let base = parsed.imdb_id.as_deref().unwrap_or(&parsed.title).trim().to_ascii_lowercase();
+    if base.is_empty() {
         return None;
     }
-    let first_char = query.chars().next()?;
+    let query = match &parsed.year {
+        Some(y) if parsed.imdb_id.is_none() => format!("{base} {y}"),
+        _ => base.clone(),
+    };
+    let first_char = base.chars().next()?;
     let url = format!(
         "https://v3.sg.media-imdb.com/suggestion/{}/{}.json",
         first_char,
@@ -267,17 +295,48 @@ async fn fetch_imdb_suggestion(
     );
     let resp = client.get(&url).send().await.ok()?;
     let json: serde_json::Value = resp.json().await.ok()?;
-    // Strictly select real titles (IMDb ID starts with "tt"), skipping lists/people like "Best Of"
-    let first = json
-        .get("d")?
-        .as_array()?
+    let arr = json.get("d")?.as_array()?;
+
+    // Strictly select real titles (IMDb ID starts with "tt") and pick the highest-scoring match
+    let target_title = parsed.title.trim().to_ascii_lowercase();
+    let target_year = parsed.year.as_deref().and_then(|y| y.parse::<i64>().ok());
+
+    let first = arr
         .iter()
-        .find(|entry| {
+        .filter(|entry| {
             entry
                 .get("id")
                 .and_then(|v| v.as_str())
                 .map(|id| id.starts_with("tt"))
                 .unwrap_or(false)
+        })
+        .max_by_key(|entry| {
+            let mut score: i64 = 0;
+            let cand_title = entry.get("l").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+            let cand_year = entry.get("y").and_then(|v| v.as_i64());
+            let qid = entry.get("qid").and_then(|v| v.as_str()).unwrap_or("");
+
+            if cand_title == target_title {
+                score += 100;
+            } else if cand_title.contains(&target_title) {
+                score += 30;
+            }
+            let extra_words = cand_title.split_whitespace().count() as i64
+                - target_title.split_whitespace().count() as i64;
+            if extra_words > 0 {
+                score -= extra_words * 15;
+            }
+            if let (Some(ty), Some(cy)) = (target_year, cand_year) {
+                if ty == cy {
+                    score += 80;
+                } else if (ty - cy).abs() > 1 {
+                    score -= 40;
+                }
+            }
+            if (!parsed.is_series && qid == "movie") || (parsed.is_series && qid == "tvSeries") {
+                score += 25;
+            }
+            score
         })?;
     let id = first.get("id")?.as_str()?.to_string();
     let l = first.get("l")?.as_str()?.to_string();
@@ -393,6 +452,15 @@ mod tests {
     fn strips_telegram_language_and_release_noise() {
         let m = parse_media_meta("Madagascar 3: Europe's Most Wanted Movie in Multiple Language T");
         assert_eq!(m.title, "Madagascar 3: Europe's Most Wanted");
+        assert!(!m.is_series);
+    }
+
+    #[test]
+    fn extracts_title_year_and_language() {
+        let m = parse_media_meta("Hail.Marry.2026.Malayalam.1080p.WEB-DL.mkv");
+        assert_eq!(m.title, "Hail Marry");
+        assert_eq!(m.year.as_deref(), Some("2026"));
+        assert_eq!(m.language.as_deref(), Some("malayalam"));
         assert!(!m.is_series);
     }
 }
