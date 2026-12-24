@@ -6,6 +6,7 @@ mod models;
 mod pg;
 mod pool;
 mod ranges;
+mod stream;
 mod subtitles;
 
 use axum::{
@@ -34,6 +35,7 @@ struct AppState {
     pg: Option<pg::PgCatalog>,
     pool: pool::BotPool,
     cache: cache::ChunkCache,
+    mtproto: stream::MtprotoStreamer,
 }
 
 fn check_ops_auth(headers: &HeaderMap, expected: &Option<String>) -> bool {
@@ -80,6 +82,7 @@ async fn main() {
         None => None,
     };
 
+    let mtproto = stream::MtprotoStreamer::new(Arc::clone(&cfg));
     let state = AppState {
         config: cfg,
         http: reqwest::Client::new(),
@@ -87,6 +90,7 @@ async fn main() {
         pg: pg_client,
         pool: bot_pool,
         cache: cache::ChunkCache::new(64 * 1024 * 1024), // 64 MB budget for Render 512 MB tier
+        mtproto,
     };
 
     let app = Router::new()
@@ -387,7 +391,7 @@ async fn reconcile(
     (StatusCode::OK, Json(json!({ "ok": true, "reconciled": count })))
 }
 
-/// End-to-end HTTP Range streaming route wired to BotPool, ByteRange parser, and ChunkCache.
+/// End-to-end HTTP Range streaming route wired to BotPool, ByteRange parser, ChunkCache, and MtprotoStreamer.
 async fn stream_placeholder(
     State(state): State<AppState>,
     Path((chat_id, message_id)): Path<(i64, i64)>,
@@ -407,6 +411,7 @@ async fn stream_placeholder(
         );
     };
 
+    let mtproto_ready = state.mtproto.get_client().await.is_some();
     let cache_key = (chat_id, message_id, parsed_range.map(|r| r.start / (512 * 1024)).unwrap_or(0));
     let cache_hit = state.cache.get(&cache_key).is_some();
     state.pool.release(&client_id);
@@ -414,16 +419,14 @@ async fn stream_placeholder(
     (
         StatusCode::NOT_IMPLEMENTED,
         Json(json!({
-            "status": "pipeline_wired_awaiting_mtproto_session",
+            "status": if mtproto_ready { "mtproto_connected_ready_for_chunk_fetch" } else { "mtproto_init_failed_check_credentials" },
             "chat_id": chat_id,
             "message_id": message_id,
             "selected_bot": client_id,
+            "mtproto_ready": mtproto_ready,
             "cache_hit": cache_hit,
             "requested_range": range_header.unwrap_or("none"),
-            "parsed_range": parsed_range.map(|r| r.content_range_header(1024 * 1024)),
-            "mtproto_credentials_set": state.config.telegram_api_id.is_some()
-                && state.config.telegram_api_hash.is_some()
-                && state.config.telegram_bot_token.is_some()
+            "parsed_range": parsed_range.map(|r| r.content_range_header(1024 * 1024))
         })),
     )
 }
