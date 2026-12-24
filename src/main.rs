@@ -106,6 +106,8 @@ async fn main() {
         .route("/tg-stream/telegram-webhook", post(telegram_webhook))
         .route("/tg-stream/reconcile", post(reconcile))
         .route("/tg-stream/enrich", post(enrich_history))
+        .route("/tg-stream/reindex", post(start_reindex))
+        .route("/tg-stream/reindex/status", get(reindex_status))
         .route("/tg-stream/trailer/:kind/:tmdb_id", get(get_trailer))
         .route(
             "/tg-stream/stream/:chat_id/:message_id/video.mp4",
@@ -471,6 +473,192 @@ async fn get_trailer(
             "direct_url": direct_url,
             "embed_url": format!("https://www.youtube.com/embed/{key}?autoplay=1&mute=1&controls=0&loop=1&playlist={key}"),
         })),
+    )
+}
+
+static REINDEX_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REINDEX_SCANNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REINDEX_INDEXED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REINDEX_DEDUPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+async fn reindex_status() -> impl IntoResponse {
+    Json(json!({
+        "running": REINDEX_RUNNING.load(std::sync::atomic::Ordering::Relaxed),
+        "scanned": REINDEX_SCANNED.load(std::sync::atomic::Ordering::Relaxed),
+        "indexed": REINDEX_INDEXED.load(std::sync::atomic::Ordering::Relaxed),
+        "deduplicated": REINDEX_DEDUPED.load(std::sync::atomic::Ordering::Relaxed),
+    }))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ReindexQuery {
+    start_id: Option<i32>,
+    end_id: Option<i32>,
+}
+
+/// Scans @jellyfinx in 100-message MTProto batches in the background with
+/// language-first IMDb/TMDB resolution and automatic movie/episode deduplication.
+async fn start_reindex(
+    State(state): State<AppState>,
+    Query(q): Query<ReindexQuery>,
+) -> impl IntoResponse {
+    if REINDEX_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "reindex already running" })),
+        );
+    }
+    REINDEX_SCANNED.store(0, std::sync::atomic::Ordering::Relaxed);
+    REINDEX_INDEXED.store(0, std::sync::atomic::Ordering::Relaxed);
+    REINDEX_DEDUPED.store(0, std::sync::atomic::Ordering::Relaxed);
+
+    let start_id = q.start_id.unwrap_or(1).max(1);
+    let end_id = q.end_id.unwrap_or(2000).max(start_id);
+
+    tokio::spawn(async move {
+        let clients = state.mtproto.get_clients().await;
+        let Some(client) = clients.values().next().cloned() else {
+            REINDEX_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+            return;
+        };
+        let username = std::env::var("TELEGRAM_CHANNEL_USERNAME")
+            .unwrap_or_else(|_| "jellyfinx".to_string());
+        let username = username.trim().trim_start_matches('@');
+        let Ok(Some(chat)) = client.resolve_username(username).await else {
+            REINDEX_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+            return;
+        };
+
+        let mut seen_movies = std::collections::HashSet::<String>::new();
+        let mut series_eps = std::collections::HashMap::<String, Vec<EpisodeItem>>::new();
+        let mut batch_start = start_id;
+        while batch_start <= end_id {
+            let batch_end = (batch_start + 99).min(end_id);
+            let ids: Vec<i32> = (batch_start..=batch_end).collect();
+            batch_start = batch_end + 1;
+            REINDEX_SCANNED.fetch_add(ids.len(), std::sync::atomic::Ordering::Relaxed);
+
+            let Ok(messages) = client.get_messages_by_id(&chat, &ids).await else {
+                continue;
+            };
+            for msg in messages.into_iter().flatten() {
+                let Some(grammers_client::types::Media::Document(doc)) = msg.media() else {
+                    continue;
+                };
+                let mime = doc.mime_type().unwrap_or("");
+                let name = doc.name();
+                if !mime.starts_with("video/")
+                    && !name.ends_with(".mkv")
+                    && !name.ends_with(".mp4")
+                    && !name.ends_with(".avi")
+                {
+                    continue;
+                }
+                let raw_label = if !name.is_empty() {
+                    name.to_string()
+                } else {
+                    msg.text().to_string()
+                };
+                if raw_label.trim().is_empty() {
+                    continue;
+                }
+
+                let parsed = parse_media_meta(&raw_label);
+                let resolved = resolve_imdb_then_tmdb(
+                    &state.http,
+                    &parsed,
+                    state.config.tmdb_api_key.as_deref(),
+                )
+                .await;
+
+                let canonical_id = if parsed.is_series {
+                    let slug = resolved
+                        .imdb_id
+                        .clone()
+                        .unwrap_or_else(|| resolved.title.to_ascii_lowercase().replace(' ', "_"));
+                    format!("series_{slug}")
+                } else {
+                    resolved
+                        .imdb_id
+                        .clone()
+                        .map(|id| format!("movie_{id}"))
+                        .unwrap_or_else(|| format!("movie_{}_{}", parsed.title.to_ascii_lowercase().replace(' ', "_"), resolved.year))
+                };
+
+                let chat_id = chat.id();
+                let msg_id = msg.id() as i64;
+                let stream_url = format!(
+                    "{}/tg-stream/stream/{}/{}/video.mp4",
+                    state.config.public_base_url, chat_id, msg_id
+                );
+
+                let episodes = if parsed.is_series {
+                    let s = parsed.season.unwrap_or(1);
+                    let e = parsed.episode.unwrap_or(1);
+                    let list = series_eps.entry(canonical_id.clone()).or_default();
+                    if list.iter().any(|ep| ep.season == s && ep.number == e) {
+                        REINDEX_DEDUPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    }
+                    list.push(EpisodeItem {
+                        season: s,
+                        number: e,
+                        title: format!("Episode {e}"),
+                        duration: doc
+                            .duration()
+                            .map(|d| format!("{} min", (d.as_secs() / 60).max(1)))
+                            .unwrap_or_else(|| "HD".to_string()),
+                        chat_id,
+                        message_id: msg_id,
+                        stream_url: stream_url.clone(),
+                    });
+                    list.sort_by_key(|ep| (ep.season, ep.number));
+                    list.clone()
+                } else {
+                    if !seen_movies.insert(canonical_id.clone()) {
+                        REINDEX_DEDUPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    }
+                    Vec::new()
+                };
+
+                let item = CatalogItem {
+                    id: canonical_id,
+                    title: resolved.title,
+                    eyebrow: format!("TELEGRAM · {}", if parsed.is_series { "SERIES" } else { "MOVIE" }),
+                    genre: if parsed.is_series { "Series".to_string() } else { "Movie".to_string() },
+                    year: resolved.year,
+                    rating: resolved.rating,
+                    overview: resolved.overview,
+                    runtime: resolved.runtime,
+                    cast: resolved.cast,
+                    language: parsed.language,
+                    imdb_id: resolved.imdb_id,
+                    tmdb_id: resolved.tmdb_id,
+                    poster_url: resolved.poster_url,
+                    backdrop_url: resolved.backdrop_url,
+                    chat_id,
+                    message_id: msg_id,
+                    stream_url,
+                    metadata_source: resolved.source,
+                    episodes,
+                };
+
+                if let Some(pg) = &state.pg {
+                    let _ = pg.upsert_item(&item).await;
+                } else {
+                    let _ = state.db.upsert_item(&item);
+                }
+                REINDEX_INDEXED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        REINDEX_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+        info!("Channel reindex completed");
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "ok": true, "status": "started", "range": [start_id, end_id] })),
     )
 }
 

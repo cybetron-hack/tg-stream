@@ -610,9 +610,10 @@ async fn fetch_tmdb_fallback(
                     || (lang.contains("tamil") && ol == "ta")
                     || (lang.contains("hindi") && ol == "hi")
                     || (lang.contains("telugu") && ol == "te")
+                    || (lang.contains("kannada") && ol == "kn")
                     || (lang.contains("english") && ol == "en")
                 {
-                    score += 60;
+                    score += 80;
                 }
             }
             score
