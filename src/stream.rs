@@ -115,9 +115,13 @@ impl MtprotoStreamer {
             return (StatusCode::NOT_FOUND, "Message has no media").into_response();
         };
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, Infallible>>(8);
+        // Use Telegram's max 512 KiB MTProto chunk size + 64-chunk read-ahead buffer
+        // Cuts round-trips by 4x compared to the default 128 KiB chunk size.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, Infallible>>(64);
         tokio::spawn(async move {
-            let mut download = client.iter_download(&Downloadable::Media(media));
+            let mut download = client
+                .iter_download(&Downloadable::Media(media))
+                .chunk_size(512 * 1024);
             while let Ok(Some(chunk)) = download.next().await {
                 if tx.send(Ok(chunk)).await.is_err() {
                     break;
@@ -134,6 +138,7 @@ impl MtprotoStreamer {
         let headers = resp.headers_mut();
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/x-matroska"));
         headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-transform"));
         resp
     }
 }
