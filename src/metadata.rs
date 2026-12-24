@@ -704,6 +704,8 @@ async fn fetch_tmdb_details_and_cast(
             .and_then(|v| v.as_array())
             .and_then(|a| a.first())
             .and_then(|v| v.as_u64())
+            .or_else(|| json.get("last_episode_to_air").and_then(|e| e.get("runtime")).and_then(|v| v.as_u64()))
+            .or_else(|| json.get("next_episode_to_air").and_then(|e| e.get("runtime")).and_then(|v| v.as_u64()))
             .map(|m| format!("{m} min"))
     };
 
