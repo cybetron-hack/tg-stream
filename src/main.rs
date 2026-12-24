@@ -391,19 +391,17 @@ async fn reconcile(
     (StatusCode::OK, Json(json!({ "ok": true, "reconciled": count })))
 }
 
-/// Live zero-disk MTProto video streaming route.
+/// Live zero-disk MTProto video streaming route with HTTP 206 Range support.
 async fn stream_placeholder(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((chat_id, message_id)): Path<(i64, i64)>,
 ) -> axum::response::Response {
-    let Some(client_id) = state.pool.acquire() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "no_bot_client_available" })),
-        )
-            .into_response();
-    };
-    let resp = state.mtproto.stream_video(chat_id, message_id).await;
-    state.pool.release(&client_id);
-    resp
+    let range_header = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok());
+    state
+        .mtproto
+        .stream_video(chat_id, message_id, range_header, &state.pool, &state.cache)
+        .await
 }
