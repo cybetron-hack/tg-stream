@@ -300,6 +300,8 @@ pub struct ResolvedMetadata {
     pub year: String,
     pub rating: String,
     pub overview: String,
+    pub runtime: Option<String>,
+    pub cast: Vec<crate::models::CastMember>,
     pub imdb_id: Option<String>,
     pub tmdb_id: Option<u64>,
     pub poster_url: Option<String>,
@@ -315,14 +317,14 @@ pub async fn resolve_imdb_then_tmdb(
 ) -> ResolvedMetadata {
     // 1. Primary: IMDb public suggestion endpoint (scored by title + year + type)
     if let Some(mut found) = fetch_imdb_suggestion(client, parsed).await {
-        // Enrich IMDb's match with TMDB's real plot overview / rating / backdrop when available
-        let needs_overview = found.overview.trim().is_empty()
-            || found.overview.contains("Add TMDB_API_KEY")
-            || found.overview.contains("Streamed directly from your Telegram channel");
-        if needs_overview {
-            if let Some(key) = tmdb_api_key {
+        // Enrich IMDb's match with TMDB's real plot overview / rating / backdrop / runtime / cast
+        if let Some(key) = tmdb_api_key {
+            let needs_overview = found.overview.trim().is_empty()
+                || found.overview.contains("Add TMDB_API_KEY")
+                || found.overview.contains("Streamed directly from your Telegram channel");
+            if needs_overview || found.cast.is_empty() || found.runtime.is_none() {
                 if let Some(tmdb) = fetch_tmdb_fallback(client, &found.title, Some(&found.year), key).await {
-                    if !tmdb.overview.trim().is_empty() {
+                    if needs_overview && !tmdb.overview.trim().is_empty() {
                         found.overview = tmdb.overview;
                     }
                     if found.rating == "IMDb" || found.rating == "NR" || found.rating.is_empty() {
@@ -334,6 +336,16 @@ pub async fn resolve_imdb_then_tmdb(
                     if found.backdrop_url.is_none() {
                         found.backdrop_url = tmdb.backdrop_url;
                     }
+                }
+            }
+            if let Some(tid) = found.tmdb_id {
+                let kind = if parsed.is_series { "tv" } else { "movie" };
+                let (rt, cast_list) = fetch_tmdb_details_and_cast(client, kind, tid, key).await;
+                if found.runtime.is_none() {
+                    found.runtime = rt;
+                }
+                if found.cast.is_empty() && !cast_list.is_empty() {
+                    found.cast = cast_list;
                 }
             }
         }
@@ -352,6 +364,8 @@ pub async fn resolve_imdb_then_tmdb(
         year: parsed.year.clone().unwrap_or_else(|| "2025".to_string()),
         rating: "NR".to_string(),
         overview: String::new(),
+        runtime: None,
+        cast: Vec::new(),
         imdb_id: parsed.imdb_id.clone(),
         tmdb_id: None,
         poster_url: None,
@@ -441,6 +455,8 @@ async fn fetch_imdb_suggestion(
         year: y,
         rating: "IMDb".to_string(),
         overview: String::new(),
+        runtime: None,
+        cast: Vec::new(),
         imdb_id: Some(id),
         tmdb_id: None,
         poster_url: poster.clone(),
@@ -516,12 +532,82 @@ async fn fetch_tmdb_fallback(
             .map(|r| format!("{r:.1}"))
             .unwrap_or_else(|| "TMDB".to_string()),
         overview,
+        runtime: None,
+        cast: Vec::new(),
         imdb_id: None,
         tmdb_id,
         poster_url: poster,
         backdrop_url: backdrop,
         source: "tmdb".to_string(),
     })
+}
+
+async fn fetch_tmdb_details_and_cast(
+    client: &reqwest::Client,
+    kind: &str,
+    tmdb_id: u64,
+    api_key: &str,
+) -> (Option<String>, Vec<crate::models::CastMember>) {
+    let is_bearer = api_key.trim().starts_with("eyJ");
+    let url = if is_bearer {
+        format!("https://api.themoviedb.org/3/{kind}/{tmdb_id}?append_to_response=credits")
+    } else {
+        format!(
+            "https://api.themoviedb.org/3/{kind}/{tmdb_id}?api_key={}&append_to_response=credits",
+            api_key.trim()
+        )
+    };
+    let req = if is_bearer {
+        client.get(&url).bearer_auth(api_key.trim())
+    } else {
+        client.get(&url)
+    };
+    let Ok(resp) = req.send().await else {
+        return (None, Vec::new());
+    };
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return (None, Vec::new());
+    };
+
+    let runtime = if kind == "movie" {
+        json.get("runtime").and_then(|v| v.as_u64()).map(|m| {
+            if m >= 60 {
+                format!("{} hr {} min", m / 60, m % 60)
+            } else {
+                format!("{m} min")
+            }
+        })
+    } else {
+        json.get("episode_run_time")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_u64())
+            .map(|m| format!("{m} min"))
+    };
+
+    let mut cast = Vec::new();
+    if let Some(arr) = json.get("credits").and_then(|c| c.get("cast")).and_then(|v| v.as_array()) {
+        for member in arr.iter().take(10) {
+            let Some(name) = member.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let role = member
+                .get("character")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Cast")
+                .to_string();
+            let profile_url = member
+                .get("profile_path")
+                .and_then(|v| v.as_str())
+                .map(|p| format!("https://image.tmdb.org/t/p/w185{p}"));
+            cast.push(crate::models::CastMember {
+                name: name.to_string(),
+                role,
+                profile_url,
+            });
+        }
+    }
+    (runtime, cast)
 }
 
 #[cfg(test)]

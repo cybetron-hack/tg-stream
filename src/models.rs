@@ -17,6 +17,14 @@ pub struct EpisodeItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CastMember {
+    pub name: String,
+    pub role: String,
+    #[serde(default)]
+    pub profile_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogItem {
     pub id: String,
     pub title: String,
@@ -25,6 +33,10 @@ pub struct CatalogItem {
     pub year: String,
     pub rating: String,
     pub overview: String,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub cast: Vec<CastMember>,
     #[serde(default)]
     pub language: Option<String>,
     pub imdb_id: Option<String>,

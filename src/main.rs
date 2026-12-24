@@ -337,6 +337,8 @@ async fn telegram_webhook(
         year: resolved.year,
         rating: resolved.rating,
         overview: resolved.overview,
+        runtime: resolved.runtime,
+        cast: resolved.cast,
         language: parsed.language.clone(),
         imdb_id: resolved.imdb_id,
         tmdb_id: resolved.tmdb_id,
@@ -411,22 +413,36 @@ async fn enrich_history(State(state): State<AppState>) -> impl IntoResponse {
     let mut enriched = 0usize;
 
     for mut item in items {
-        let needs_overview = item.overview.trim().is_empty()
+        let needs_enrich = item.overview.trim().is_empty()
             || item.overview.contains("Add TMDB_API_KEY")
-            || item.overview.contains("Streamed directly from your Telegram channel");
-        if !needs_overview {
+            || item.overview.contains("Streamed directly from your Telegram channel")
+            || item.cast.is_empty()
+            || item.runtime.is_none();
+        if !needs_enrich {
             continue;
         }
 
         let parsed = parse_media_meta(&item.title);
         let resolved = resolve_imdb_then_tmdb(&state.http, &parsed, tmdb_key).await;
 
+        let mut updated = false;
         if !resolved.overview.contains("Add TMDB_API_KEY") && !resolved.overview.trim().is_empty() {
             item.overview = resolved.overview;
+            updated = true;
+        }
+        if !resolved.cast.is_empty() {
+            item.cast = resolved.cast;
+            updated = true;
+        }
+        if resolved.runtime.is_some() {
+            item.runtime = resolved.runtime;
+            updated = true;
+        }
+        if updated {
             if item.year == "—" || item.year.is_empty() {
                 item.year = resolved.year;
             }
-            if !resolved.rating.is_empty() && resolved.rating != "—" {
+            if !resolved.rating.is_empty() && resolved.rating != "—" && resolved.rating != "IMDb" {
                 item.rating = resolved.rating;
             }
             if item.poster_url.is_none() {
