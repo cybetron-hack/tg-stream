@@ -8,19 +8,24 @@ use axum::response::{IntoResponse, Response};
 use grammers_client::types::Downloadable;
 use grammers_client::{Client, Config as GrammersConfig, InitParams};
 use grammers_session::Session;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 use tracing::{info, warn};
 
 const CHUNK_SIZE: u64 = 512 * 1024; // 512 KiB (Telegram MTProto max chunk size)
+const STRIPE_WINDOW: usize = 6; // Fetch up to 6 chunks in parallel across the bot pool
 
 type MediaCacheKey = (String, i64, i64); // (client_id, chat_id, message_id)
 type MediaCacheVal = (grammers_client::types::Media, u64);
 
-/// Lazily-initialized multi-bot Telegram MTProto client pool for zero-disk
-/// chunk streaming with HTTP 206 Partial Content, LRU cache, and failover.
+/// Multi-bot Telegram MTProto streamer with:
+/// - Parallel chunk striping (up to 6 bots fetching consecutive 512 KiB chunks simultaneously)
+/// - HTTP 206 Partial Content + Content-Length + Content-Range + 416
+/// - Shared bounded LRU chunk cache (0 ms hits on seek/probe)
+/// - Per-bot cached Media handle (skips resolve_username + get_messages_by_id on every seek)
+/// - Automatic per-chunk failover across healthy bots
 #[derive(Clone)]
 pub struct MtprotoStreamer {
     clients: Arc<OnceCell<HashMap<String, Client>>>,
@@ -37,7 +42,12 @@ impl MtprotoStreamer {
         }
     }
 
-    async fn connect_one(id: String, api_id: i32, api_hash: String, bot_token: String) -> Option<(String, Client)> {
+    async fn connect_one(
+        id: String,
+        api_id: i32,
+        api_hash: String,
+        bot_token: String,
+    ) -> Option<(String, Client)> {
         info!("Connecting grammers MTProto client [{id}]...");
         let client = match Client::connect(GrammersConfig {
             session: Session::new(),
@@ -59,7 +69,6 @@ impl MtprotoStreamer {
             return None;
         }
 
-        // Drive the MTProto network runner in the background
         let runner_client = client.clone();
         tokio::spawn(async move {
             let _ = runner_client.step().await;
@@ -109,17 +118,126 @@ impl MtprotoStreamer {
                         map.insert(id, client);
                     }
                 }
-                info!("MTProto multi-bot pool ready: {} client(s) connected", map.len());
+                info!(
+                    "MTProto multi-bot pool ready: {} client(s) connected",
+                    map.len()
+                );
                 map
             })
             .await
     }
 
-    /// Streams raw video bytes directly from Telegram MTProto with:
-    /// - HTTP 206 Partial Content + Content-Length + Content-Range
-    /// - Multi-bot least-loaded selection & failover
-    /// - Bounded LRU chunk cache (0 ms hits on seek/probe)
-    /// - 512 KiB chunks + 64-chunk read-ahead buffer
+    /// Resolves (and caches) a bot's Media handle and exact file size for (chat_id, message_id).
+    async fn resolve_media(
+        client_id: &str,
+        client: &Client,
+        chat_id: i64,
+        message_id: i64,
+        media_cache: &Arc<tokio::sync::RwLock<HashMap<MediaCacheKey, MediaCacheVal>>>,
+    ) -> Option<(grammers_client::types::Media, u64)> {
+        let meta_key = (client_id.to_string(), chat_id, message_id);
+        if let Some(hit) = media_cache.read().await.get(&meta_key).cloned() {
+            return Some(hit);
+        }
+
+        let username = std::env::var("TELEGRAM_CHANNEL_USERNAME")
+            .unwrap_or_else(|_| "jellyfinx".to_string());
+        let username = username.trim().trim_start_matches('@');
+
+        let chat = match client.resolve_username(username).await {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                warn!("resolve_username({username}) returned None on [{client_id}]");
+                return None;
+            }
+            Err(err) => {
+                warn!("resolve_username({username}) failed on [{client_id}]: {err}");
+                return None;
+            }
+        };
+
+        let messages = match client.get_messages_by_id(&chat, &[message_id as i32]).await {
+            Ok(m) => m,
+            Err(err) => {
+                warn!("get_messages_by_id failed on [{client_id}]: {err}");
+                return None;
+            }
+        };
+
+        let Some(Some(msg)) = messages.into_iter().next() else {
+            return None;
+        };
+        let media = msg.media()?;
+        let size = match &media {
+            grammers_client::types::Media::Document(doc) => doc.size() as u64,
+            _ => 0,
+        };
+
+        media_cache
+            .write()
+            .await
+            .insert(meta_key, (media.clone(), size));
+        Some((media, size))
+    }
+
+    /// Fetches a single 512 KiB chunk from cache or via a least-loaded bot with failover.
+    async fn fetch_single_chunk(
+        clients: Arc<HashMap<String, Client>>,
+        media_cache: Arc<tokio::sync::RwLock<HashMap<MediaCacheKey, MediaCacheVal>>>,
+        pool: BotPool,
+        cache: ChunkCache,
+        chat_id: i64,
+        message_id: i64,
+        chunk_idx: u64,
+    ) -> Option<Vec<u8>> {
+        let cache_key = (chat_id, message_id, chunk_idx);
+        if let Some(hit) = cache.get(&cache_key) {
+            return Some(hit);
+        }
+
+        for attempt in 0..3 {
+            let client_id = pool
+                .acquire()
+                .or_else(|| clients.keys().next().cloned())?;
+            let Some(client) = clients.get(&client_id).cloned() else {
+                pool.release(&client_id);
+                continue;
+            };
+
+            let resolved =
+                Self::resolve_media(&client_id, &client, chat_id, message_id, &media_cache).await;
+            let Some((media, _)) = resolved else {
+                pool.release(&client_id);
+                continue;
+            };
+
+            let downloadable = Downloadable::Media(media);
+            let mut download = client
+                .iter_download(&downloadable)
+                .chunk_size(CHUNK_SIZE as i32)
+                .skip_chunks(chunk_idx as i32);
+
+            let res = download.next().await;
+            pool.release(&client_id);
+
+            match res {
+                Ok(Some(bytes)) => {
+                    cache.insert(cache_key, bytes.clone());
+                    return Some(bytes);
+                }
+                Ok(None) => return None, // EOF
+                Err(err) => {
+                    warn!(
+                        "Chunk {chunk_idx} attempt {} failed on [{client_id}]: {err}",
+                        attempt + 1
+                    );
+                }
+            }
+        }
+        None
+    }
+
+    /// Streams raw video bytes using parallel multi-bot chunk striping and HTTP 206 ranges.
     pub async fn stream_video(
         &self,
         chat_id: i64,
@@ -128,81 +246,36 @@ impl MtprotoStreamer {
         pool: &BotPool,
         cache: &ChunkCache,
     ) -> Response {
-        let clients = self.get_clients().await;
-        if clients.is_empty() {
+        let clients_ref = self.get_clients().await;
+        if clients_ref.is_empty() {
             return (StatusCode::SERVICE_UNAVAILABLE, "MTProto pool unavailable").into_response();
         }
+        let clients_arc = Arc::new(clients_ref.clone());
 
-        let Some(client_id) = pool.acquire() else {
-            return (StatusCode::SERVICE_UNAVAILABLE, "All bots busy").into_response();
-        };
-
-        let client = match clients.get(&client_id).or_else(|| clients.values().next()) {
+        // Resolve initial file size using any available bot (cached after first hit)
+        let first_cid = pool
+            .acquire()
+            .or_else(|| clients_arc.keys().next().cloned())
+            .unwrap_or_else(|| "primary".to_string());
+        let first_client = match clients_arc
+            .get(&first_cid)
+            .or_else(|| clients_arc.values().next())
+        {
             Some(c) => c.clone(),
             None => {
-                pool.release(&client_id);
-                return (StatusCode::SERVICE_UNAVAILABLE, "MTProto client missing").into_response();
+                pool.release(&first_cid);
+                return (StatusCode::SERVICE_UNAVAILABLE, "No MTProto client").into_response();
             }
         };
 
-        // Fast path: check cached (Media, total_size) so Range probes skip MTProto RPCs
-        let meta_key = (client_id.clone(), chat_id, message_id);
-        let cached_media = {
-            let guard = self.media_cache.read().await;
-            guard.get(&meta_key).cloned()
+        let resolved =
+            Self::resolve_media(&first_cid, &first_client, chat_id, message_id, &self.media_cache)
+                .await;
+        pool.release(&first_cid);
+
+        let Some((_media, total_size)) = resolved else {
+            return (StatusCode::NOT_FOUND, "Message or media not found").into_response();
         };
-
-        let (media, total_size) = if let Some(hit) = cached_media {
-            hit
-        } else {
-            // Resolve public channel username (bots cannot call getDialogs over MTProto)
-            let username = std::env::var("TELEGRAM_CHANNEL_USERNAME")
-                .unwrap_or_else(|_| "jellyfinx".to_string());
-            let username = username.trim().trim_start_matches('@');
-
-            let target_chat = match client.resolve_username(username).await {
-                Ok(Some(chat)) => Some(chat),
-                Ok(None) => None,
-                Err(err) => {
-                    warn!("resolve_username({username}) failed on [{client_id}]: {err}");
-                    None
-                }
-            };
-
-            let Some(chat) = target_chat else {
-                pool.release(&client_id);
-                return (StatusCode::NOT_FOUND, "Channel not found via resolve_username").into_response();
-            };
-
-            let messages = match client.get_messages_by_id(&chat, &[message_id as i32]).await {
-                Ok(m) => m,
-                Err(err) => {
-                    warn!("get_messages_by_id failed on [{client_id}]: {err}");
-                    pool.release(&client_id);
-                    return (StatusCode::BAD_GATEWAY, "Failed to fetch Telegram message").into_response();
-                }
-            };
-
-            let Some(Some(msg)) = messages.into_iter().next() else {
-                pool.release(&client_id);
-                return (StatusCode::NOT_FOUND, "Message not found").into_response();
-            };
-
-            let Some(media) = msg.media() else {
-                pool.release(&client_id);
-                return (StatusCode::NOT_FOUND, "Message has no media").into_response();
-            };
-
-            let size = match &media {
-                grammers_client::types::Media::Document(doc) => doc.size() as u64,
-                _ => 0,
-            };
-
-            let mut guard = self.media_cache.write().await;
-            guard.insert(meta_key, (media.clone(), size));
-            (media, size)
-        };
-        let downloadable = Downloadable::Media(media);
 
         let (status, start, end, content_range) = match (range_header, total_size) {
             (Some(hdr), size) if size > 0 => match parse_range(hdr, size) {
@@ -213,7 +286,6 @@ impl MtprotoStreamer {
                     Some(r.content_range_header(size)),
                 ),
                 Err(RangeError::NotSatisfiable) => {
-                    pool.release(&client_id);
                     let mut resp = Response::new(Body::empty());
                     *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
                     if let Ok(val) = HeaderValue::from_str(&format!("bytes */{size}")) {
@@ -232,46 +304,62 @@ impl MtprotoStreamer {
             None
         };
         let start_chunk = start / CHUNK_SIZE;
+        let end_chunk = if total_size > 0 {
+            end / CHUNK_SIZE
+        } else {
+            u64::MAX
+        };
         let skip_leading = (start % CHUNK_SIZE) as usize;
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, Infallible>>(64);
-        let pool_guard = pool.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, Infallible>>(32);
+        let pool_clone = pool.clone();
         let cache_clone = cache.clone();
-        let cid = client_id.clone();
+        let media_cache_clone = Arc::clone(&self.media_cache);
 
+        // Sliding window of up to STRIPE_WINDOW parallel chunk fetches across all bots
         tokio::spawn(async move {
-            let mut download = client
-                .iter_download(&downloadable)
-                .chunk_size(CHUNK_SIZE as i32)
-                .skip_chunks(start_chunk as i32);
-
-            let mut chunk_idx = start_chunk;
+            let mut next_to_spawn = start_chunk;
+            let mut inflight: VecDeque<(u64, tokio::task::JoinHandle<Option<Vec<u8>>>)> =
+                VecDeque::new();
             let mut emitted: u64 = 0;
 
-            loop {
+            let spawn_more = |next: &mut u64,
+                              q: &mut VecDeque<(u64, tokio::task::JoinHandle<Option<Vec<u8>>>)>| {
+                while q.len() < STRIPE_WINDOW && *next <= end_chunk {
+                    let idx = *next;
+                    *next += 1;
+                    let h = tokio::spawn(Self::fetch_single_chunk(
+                        Arc::clone(&clients_arc),
+                        Arc::clone(&media_cache_clone),
+                        pool_clone.clone(),
+                        cache_clone.clone(),
+                        chat_id,
+                        message_id,
+                        idx,
+                    ));
+                    q.push_back((idx, h));
+                }
+            };
+
+            spawn_more(&mut next_to_spawn, &mut inflight);
+
+            while let Some((chunk_idx, handle)) = inflight.pop_front() {
                 if let Some(needed) = total_needed {
                     if emitted >= needed {
                         break;
                     }
                 }
 
-                let cache_key = (chat_id, message_id, chunk_idx);
-                let chunk_bytes = if let Some(hit) = cache_clone.get(&cache_key) {
-                    hit
-                } else {
-                    match download.next().await {
-                        Ok(Some(bytes)) => {
-                            cache_clone.insert(cache_key, bytes.clone());
-                            bytes
-                        }
-                        _ => break,
-                    }
+                // Immediately refill the parallel window as soon as we pop the head chunk
+                spawn_more(&mut next_to_spawn, &mut inflight);
+
+                let Ok(Some(chunk_bytes)) = handle.await else {
+                    break;
                 };
 
                 let mut slice = chunk_bytes.as_slice();
                 if chunk_idx == start_chunk && skip_leading > 0 {
                     if skip_leading >= slice.len() {
-                        chunk_idx += 1;
                         continue;
                     }
                     slice = &slice[skip_leading..];
@@ -285,14 +373,14 @@ impl MtprotoStreamer {
                 }
 
                 emitted += slice.len() as u64;
-                chunk_idx += 1;
-
                 if tx.send(Ok(slice.to_vec())).await.is_err() {
+                    // Client disconnected (e.g., user scrubbed/seeked) — abort remaining tasks
+                    for (_, h) in inflight {
+                        h.abort();
+                    }
                     break;
                 }
             }
-
-            pool_guard.release(&cid);
         });
 
         let stream = futures_util::stream::unfold(rx, |mut rx| async {
