@@ -105,6 +105,7 @@ async fn main() {
         .route("/tg-stream/review", get(get_review_queue))
         .route("/tg-stream/telegram-webhook", post(telegram_webhook))
         .route("/tg-stream/reconcile", post(reconcile))
+        .route("/tg-stream/enrich", post(enrich_history))
         .route(
             "/tg-stream/stream/:chat_id/:message_id/video.mp4",
             get(stream_placeholder),
@@ -389,6 +390,73 @@ async fn reconcile(
     }
     let count = state.db.count_items().unwrap_or(0);
     (StatusCode::OK, Json(json!({ "ok": true, "reconciled": count })))
+}
+
+/// Re-enriches all existing catalog items in Supabase/SQLite using TMDB_API_KEY.
+async fn enrich_history(State(state): State<AppState>) -> impl IntoResponse {
+    let tmdb_key = state.config.tmdb_api_key.as_deref();
+    if tmdb_key.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "TMDB_API_KEY not set on server" })),
+        );
+    }
+
+    let items = match &state.pg {
+        Some(pg) => pg.list_items().await,
+        None => state.db.list_items().unwrap_or_default(),
+    };
+
+    let checked = items.len();
+    let mut enriched = 0usize;
+
+    for mut item in items {
+        let needs_overview = item.overview.trim().is_empty()
+            || item.overview.contains("Add TMDB_API_KEY")
+            || item.overview.contains("Streamed directly from your Telegram channel");
+        if !needs_overview {
+            continue;
+        }
+
+        let parsed = parse_media_meta(&item.title);
+        let resolved = resolve_imdb_then_tmdb(&state.http, &parsed, tmdb_key).await;
+
+        if !resolved.overview.contains("Add TMDB_API_KEY") && !resolved.overview.trim().is_empty() {
+            item.overview = resolved.overview;
+            if item.year == "—" || item.year.is_empty() {
+                item.year = resolved.year;
+            }
+            if !resolved.rating.is_empty() && resolved.rating != "—" {
+                item.rating = resolved.rating;
+            }
+            if item.poster_url.is_none() {
+                item.poster_url = resolved.poster_url;
+            }
+            if item.backdrop_url.is_none() {
+                item.backdrop_url = resolved.backdrop_url;
+            }
+            if item.imdb_id.is_none() {
+                item.imdb_id = resolved.imdb_id;
+            }
+            if item.tmdb_id.is_none() {
+                item.tmdb_id = resolved.tmdb_id;
+            }
+            item.metadata_source = resolved.source;
+
+            if let Some(pg) = &state.pg {
+                let _ = pg.upsert_item(&item).await;
+            } else {
+                let _ = state.db.upsert_item(&item);
+            }
+            enriched += 1;
+        }
+    }
+
+    info!("Enriched {enriched}/{checked} catalog items via TMDB");
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "checked": checked, "enriched": enriched })),
+    )
 }
 
 /// Live zero-disk MTProto video streaming route with HTTP 206 Range support.
