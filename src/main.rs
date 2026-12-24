@@ -448,6 +448,18 @@ async fn get_trailer(
         );
     };
 
+    let yt_url = format!("https://www.youtube.com/watch?v={key}");
+    // Extract direct playable MP4 stream URL via yt-dlp (no download/ffmpeg, ~35 MB spike, exits immediately)
+    let direct_url = tokio::process::Command::new("yt-dlp")
+        .args(["-f", "best[ext=mp4]/best", "-g", "--no-playlist", "--no-warnings", &yt_url])
+        .output()
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+        .filter(|s| s.starts_with("http"));
+
     (
         StatusCode::OK,
         Json(json!({
@@ -455,7 +467,8 @@ async fn get_trailer(
             "tmdb_id": tmdb_id,
             "kind": media_kind,
             "youtube_key": key,
-            "youtube_url": format!("https://www.youtube.com/watch?v={key}"),
+            "youtube_url": yt_url,
+            "direct_url": direct_url,
             "embed_url": format!("https://www.youtube.com/embed/{key}?autoplay=1&mute=1&controls=0&loop=1&playlist={key}"),
         })),
     )
