@@ -36,7 +36,7 @@ impl AppConfig {
             .unwrap_or(8080);
 
         let public_base_url = first_env(&["PUBLIC_BASE_URL", "PUBLIC_URL"])
-            .unwrap_or_else(|| "https://jishnupg-filetolink.hf.space".to_string())
+            .unwrap_or_else(|| "https://tg-stream-ml2y.onrender.com".to_string())
             .trim_end_matches('/')
             .to_string();
 
