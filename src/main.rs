@@ -106,6 +106,7 @@ async fn main() {
         .route("/tg-stream/telegram-webhook", post(telegram_webhook))
         .route("/tg-stream/reconcile", post(reconcile))
         .route("/tg-stream/enrich", post(enrich_history))
+        .route("/tg-stream/trailer/:kind/:tmdb_id", get(get_trailer))
         .route(
             "/tg-stream/stream/:chat_id/:message_id/video.mp4",
             get(stream_placeholder),
@@ -381,6 +382,83 @@ async fn telegram_webhook(
 
     info!("Indexed {} ({}) from chat {}", item.title, item.id, msg.chat.id);
     (StatusCode::OK, Json(json!({ "ok": true, "item_id": item.id })))
+}
+
+/// Fetches the best official YouTube trailer for a TMDB movie or TV series.
+async fn get_trailer(
+    State(state): State<AppState>,
+    Path((kind, tmdb_id)): Path<(String, u64)>,
+) -> impl IntoResponse {
+    let Some(api_key) = state.config.tmdb_api_key.as_deref() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "TMDB_API_KEY not configured" })),
+        );
+    };
+
+    let media_kind = if kind.eq_ignore_ascii_case("tv") || kind.eq_ignore_ascii_case("series") {
+        "tv"
+    } else {
+        "movie"
+    };
+    let is_bearer = api_key.trim().starts_with("eyJ");
+    let url = if is_bearer {
+        format!("https://api.themoviedb.org/3/{media_kind}/{tmdb_id}/videos")
+    } else {
+        format!(
+            "https://api.themoviedb.org/3/{media_kind}/{tmdb_id}/videos?api_key={}",
+            api_key.trim()
+        )
+    };
+    let req = if is_bearer {
+        state.http.get(&url).bearer_auth(api_key.trim())
+    } else {
+        state.http.get(&url)
+    };
+    let Ok(resp) = req.send().await else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": "TMDB request failed" })),
+        );
+    };
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": "Invalid TMDB response" })),
+        );
+    };
+
+    let best = json
+        .get("results")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .filter(|v| v.get("site").and_then(|s| s.as_str()) == Some("YouTube"))
+                .max_by_key(|v| {
+                    let is_trailer = v.get("type").and_then(|s| s.as_str()) == Some("Trailer");
+                    let is_official = v.get("official").and_then(|b| b.as_bool()).unwrap_or(false);
+                    (if is_trailer { 10 } else { 0 }) + (if is_official { 5 } else { 0 })
+                })
+        });
+
+    let Some(key) = best.and_then(|v| v.get("key")).and_then(|s| s.as_str()) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "No trailer found" })),
+        );
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "tmdb_id": tmdb_id,
+            "kind": media_kind,
+            "youtube_key": key,
+            "youtube_url": format!("https://www.youtube.com/watch?v={key}"),
+            "embed_url": format!("https://www.youtube.com/embed/{key}?autoplay=1&mute=1&controls=0&loop=1&playlist={key}"),
+        })),
+    )
 }
 
 async fn reconcile(
