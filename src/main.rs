@@ -606,7 +606,7 @@ async fn start_reindex(
                         title: format!("Episode {e}"),
                         duration: doc
                             .duration()
-                            .map(|d| format!("{} min", (d.as_secs() / 60).max(1)))
+                            .map(|d| format!("{} min", ((d / 60.0) as u64).max(1)))
                             .unwrap_or_else(|| "HD".to_string()),
                         chat_id,
                         message_id: msg_id,
