@@ -314,7 +314,29 @@ pub async fn resolve_imdb_then_tmdb(
     tmdb_api_key: Option<&str>,
 ) -> ResolvedMetadata {
     // 1. Primary: IMDb public suggestion endpoint (scored by title + year + type)
-    if let Some(found) = fetch_imdb_suggestion(client, parsed).await {
+    if let Some(mut found) = fetch_imdb_suggestion(client, parsed).await {
+        // Enrich IMDb's match with TMDB's real plot overview / rating / backdrop when available
+        let needs_overview = found.overview.trim().is_empty()
+            || found.overview.contains("Add TMDB_API_KEY")
+            || found.overview.contains("Streamed directly from your Telegram channel");
+        if needs_overview {
+            if let Some(key) = tmdb_api_key {
+                if let Some(tmdb) = fetch_tmdb_fallback(client, &found.title, Some(&found.year), key).await {
+                    if !tmdb.overview.trim().is_empty() {
+                        found.overview = tmdb.overview;
+                    }
+                    if found.rating == "IMDb" || found.rating == "NR" || found.rating.is_empty() {
+                        found.rating = tmdb.rating;
+                    }
+                    if found.tmdb_id.is_none() {
+                        found.tmdb_id = tmdb.tmdb_id;
+                    }
+                    if found.backdrop_url.is_none() {
+                        found.backdrop_url = tmdb.backdrop_url;
+                    }
+                }
+            }
+        }
         return found;
     }
 
