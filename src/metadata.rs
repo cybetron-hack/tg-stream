@@ -81,7 +81,9 @@ pub fn parse_media_meta(raw_name: &str) -> ParsedMediaMeta {
         }
     }
 
-    for tok in tokens {
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
         let lower = tok
             .trim_matches(|c: char| !c.is_alphanumeric())
             .to_ascii_lowercase();
@@ -89,6 +91,28 @@ pub fn parse_media_meta(raw_name: &str) -> ParsedMediaMeta {
             season = Some(sec);
             episode = Some(ep);
             break;
+        }
+        // Handle multi-token formats: "Season 1 Episode 2", "Season 1 Ep 2", "S01 E02", "Ep 05"
+        if lower == "season" && idx + 1 < tokens.len() {
+            if let Ok(sec) = tokens[idx + 1].trim_matches(|c: char| !c.is_alphanumeric()).parse::<u32>() {
+                season = Some(sec);
+                if idx + 3 < tokens.len() {
+                    let next_lbl = tokens[idx + 2].trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
+                    if matches!(next_lbl.as_str(), "ep" | "episode" | "e") {
+                        if let Ok(ep) = tokens[idx + 3].trim_matches(|c: char| !c.is_alphanumeric()).parse::<u32>() {
+                            episode = Some(ep);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        if matches!(lower.as_str(), "ep" | "episode") && idx + 1 < tokens.len() {
+            if let Ok(ep) = tokens[idx + 1].trim_matches(|c: char| !c.is_alphanumeric()).parse::<u32>() {
+                season = Some(season.unwrap_or(1));
+                episode = Some(ep);
+                break;
+            }
         }
         if lower.len() == 4 && lower.chars().all(|c| c.is_ascii_digit()) {
             if let Ok(y) = lower.parse::<u32>() {
@@ -101,6 +125,7 @@ pub fn parse_media_meta(raw_name: &str) -> ParsedMediaMeta {
             break;
         }
         title_tokens.push(tok.to_string());
+        idx += 1;
     }
 
     // Trim trailing filler words like "in", "the", "full"
@@ -211,24 +236,62 @@ fn is_noise_token(lower: &str) -> bool {
             | "amzn"
             | "nf"
             | "dsnp"
+            | "sunnxt"
+            | "hotstar"
+            | "jiohotstar"
+            | "jiocinema"
+            | "sonyliv"
+            | "zee5"
+            | "mxplayer"
+            | "voot"
+            | "airtel"
+            | "manoramamax"
+            | "primevideo"
+            | "mmax"
             | "mkv"
             | "mp4"
     )
 }
 
 fn parse_season_episode(lower: &str) -> Option<(u32, u32)> {
-    let s_idx = lower.find('s')?;
-    let rest = &lower[s_idx + 1..];
-    let e_idx = rest.find('e')?;
-    let s_part = &rest[..e_idx];
-    let e_part = &rest[e_idx + 1..];
-    if s_part.is_empty() || e_part.is_empty() {
-        return None;
+    // 1. Standard S01E02 / s1e2
+    if let Some(s_idx) = lower.find('s') {
+        let rest = &lower[s_idx + 1..];
+        if let Some(e_idx) = rest.find('e') {
+            let s_part = &rest[..e_idx];
+            let e_part = &rest[e_idx + 1..];
+            if !s_part.is_empty() && !e_part.is_empty() {
+                if let Ok(s) = s_part.parse::<u32>() {
+                    let e_digits: String = e_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(e) = e_digits.parse::<u32>() {
+                        return Some((s, e));
+                    }
+                }
+            }
+        }
     }
-    let s = s_part.parse::<u32>().ok()?;
-    let e_digits: String = e_part.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let e = e_digits.parse::<u32>().ok()?;
-    Some((s, e))
+    // 2. Alternate 1x02 format
+    if let Some((s_part, e_part)) = lower.split_once('x') {
+        if !s_part.is_empty() && !e_part.is_empty() && s_part.chars().all(|c| c.is_ascii_digit()) {
+            let e_digits: String = e_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let (Ok(s), Ok(e)) = (s_part.parse::<u32>(), e_digits.parse::<u32>()) {
+                if s <= 50 && e <= 999 {
+                    return Some((s, e));
+                }
+            }
+        }
+    }
+    // 3. Standalone E01 / Ep05
+    if let Some(rest) = lower.strip_prefix("ep").or_else(|| lower.strip_prefix('e')) {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(e) = rest.parse::<u32>() {
+                if (1..=999).contains(&e) {
+                    return Some((1, e));
+                }
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -462,5 +525,26 @@ mod tests {
         assert_eq!(m.year.as_deref(), Some("2026"));
         assert_eq!(m.language.as_deref(), Some("malayalam"));
         assert!(!m.is_series);
+    }
+
+    #[test]
+    fn parses_season_episode_word_and_alternate_formats() {
+        let m1 = parse_media_meta("Pluribus Season 1 Episode 2 1080p WEB-DL.mkv");
+        assert_eq!(m1.title, "Pluribus");
+        assert_eq!(m1.season, Some(1));
+        assert_eq!(m1.episode, Some(2));
+        assert!(m1.is_series);
+
+        let m2 = parse_media_meta("Dark.1x04.720p.mkv");
+        assert_eq!(m2.title, "Dark");
+        assert_eq!(m2.season, Some(1));
+        assert_eq!(m2.episode, Some(4));
+        assert!(m2.is_series);
+
+        let m3 = parse_media_meta("Severance Ep 05 1080p.mkv");
+        assert_eq!(m3.title, "Severance");
+        assert_eq!(m3.season, Some(1));
+        assert_eq!(m3.episode, Some(5));
+        assert!(m3.is_series);
     }
 }
