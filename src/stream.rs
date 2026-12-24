@@ -132,7 +132,7 @@ impl MtprotoStreamer {
         let mut resp = Response::new(Body::from_stream(stream));
         *resp.status_mut() = StatusCode::OK;
         let headers = resp.headers_mut();
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/x-matroska"));
         headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         resp
     }
