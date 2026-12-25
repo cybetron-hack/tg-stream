@@ -1005,6 +1005,32 @@ async fn enrich_history(State(state): State<AppState>) -> impl IntoResponse {
             item.tmdb_id = resolved.tmdb_id;
             updated = true;
         }
+        // Fill real TMDB episode titles for any series episode still named "Episode N"
+        if !item.episodes.is_empty() {
+            if let (Some(tid), Some(api_key)) = (item.tmdb_id, tmdb_key) {
+                let mut season_cache =
+                    std::collections::HashMap::<u32, std::collections::HashMap<u32, String>>::new();
+                for ep in item.episodes.iter_mut() {
+                    let is_placeholder = ep.title.trim().is_empty()
+                        || ep.title.trim().eq_ignore_ascii_case(&format!("Episode {}", ep.number));
+                    if is_placeholder {
+                        if !season_cache.contains_key(&ep.season) {
+                            let titles =
+                                metadata::fetch_tmdb_season_titles(&state.http, tid, ep.season, api_key)
+                                    .await;
+                            season_cache.insert(ep.season, titles);
+                        }
+                        if let Some(real_title) = season_cache
+                            .get(&ep.season)
+                            .and_then(|m| m.get(&ep.number))
+                        {
+                            ep.title = real_title.clone();
+                            updated = true;
+                        }
+                    }
+                }
+            }
+        }
         if updated {
             if item.year == "—" || item.year.is_empty() {
                 item.year = resolved.year;
