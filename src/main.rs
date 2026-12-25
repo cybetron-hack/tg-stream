@@ -110,6 +110,7 @@ async fn main() {
         .route("/tg-stream/reindex/status", get(reindex_status))
         .route("/tg-stream/filenames", get(list_filenames))
         .route("/tg-stream/override", post(override_item))
+        .route("/tg-stream/overrides", get(list_overrides))
         .route("/tg-stream/item/:id", axum::routing::delete(delete_item))
         .route("/tg-stream/trailer/:kind/:tmdb_id", get(get_trailer))
         .route(
@@ -521,10 +522,14 @@ async fn start_reindex(
     let should_wipe = q.wipe.unwrap_or(false);
 
     tokio::spawn(async move {
+        let locked_overrides = match &state.pg {
+            Some(pg) => pg.list_overrides().await,
+            None => Vec::new(),
+        };
         if should_wipe {
             if let Some(pg) = &state.pg {
                 let _ = pg.clear_items().await;
-                info!("Wiped media_items table in Supabase before clean reindex");
+                info!("Wiped media_items table in Supabase (kept {} locked overrides)", locked_overrides.len());
             }
         }
         let clients = state.mtproto.get_clients().await;
@@ -585,36 +590,79 @@ async fn start_reindex(
                         parsed.language = cap_parsed.language;
                     }
                 }
-                let resolved = resolve_imdb_then_tmdb(
-                    &state.http,
-                    &parsed,
-                    state.config.tmdb_api_key.as_deref(),
-                )
-                .await;
+                let chat_id = chat.id();
+                let msg_id = msg.id() as i64;
+                let parsed_slug = parsed
+                    .title
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect::<String>()
+                    .split('_')
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("_");
+                let prelim_series_id = format!("series_{parsed_slug}");
+
+                // Locked user override ALWAYS wins over automated extraction/IMDb/TMDB
+                let matched_override = locked_overrides.iter().find(|ov| {
+                    ov.locked
+                        && ((ov.chat_id == Some(chat_id) && ov.message_id == Some(msg_id))
+                            || ov.item_id == prelim_series_id
+                            || ov.normalized_key.as_deref() == Some(parsed_slug.as_str()))
+                });
+
+                let (resolved, is_locked) = if let Some(ov) = matched_override {
+                    parsed.title = ov.title.clone();
+                    parsed.year = Some(ov.year.clone());
+                    if ov.language.is_some() {
+                        parsed.language = ov.language.clone();
+                    }
+                    parsed.is_series = ov.is_series;
+                    let r = if let (Some(tid), Some(api_key)) =
+                        (ov.tmdb_id, state.config.tmdb_api_key.as_deref())
+                    {
+                        let kind = if ov.is_series { "tv" } else { "movie" };
+                        match metadata::fetch_tmdb_by_id(&state.http, kind, tid, api_key).await {
+                            Some(mut m) => {
+                                m.source = "manual_override".to_string();
+                                m
+                            }
+                            None => resolve_imdb_then_tmdb(&state.http, &parsed, Some(api_key)).await,
+                        }
+                    } else {
+                        let mut m = resolve_imdb_then_tmdb(
+                            &state.http,
+                            &parsed,
+                            state.config.tmdb_api_key.as_deref(),
+                        )
+                        .await;
+                        m.source = "manual_override".to_string();
+                        m
+                    };
+                    (r, true)
+                } else {
+                    (
+                        resolve_imdb_then_tmdb(
+                            &state.http,
+                            &parsed,
+                            state.config.tmdb_api_key.as_deref(),
+                        )
+                        .await,
+                        false,
+                    )
+                };
 
                 let canonical_id = if parsed.is_series {
-                    // Group all seasons & episodes of a show under one card by normalized parsed title
-                    let clean_slug = parsed
-                        .title
-                        .to_ascii_lowercase()
-                        .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                        .collect::<String>()
-                        .split('_')
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("_");
-                    format!("series_{clean_slug}")
+                    format!("series_{parsed_slug}")
                 } else {
                     resolved
                         .imdb_id
                         .clone()
                         .map(|id| format!("movie_{id}"))
-                        .unwrap_or_else(|| format!("movie_{}_{}", parsed.title.to_ascii_lowercase().replace(' ', "_"), resolved.year))
+                        .unwrap_or_else(|| format!("movie_{}_{}", parsed_slug, resolved.year))
                 };
-
-                let chat_id = chat.id();
-                let msg_id = msg.id() as i64;
+                let _ = is_locked;
                 let stream_url = format!(
                     "{}/tg-stream/stream/{}/{}/video.mp4",
                     state.config.public_base_url, chat_id, msg_id
@@ -846,9 +894,22 @@ async fn override_item(
     item.metadata_source = "manual_override".to_string();
 
     if let Some(pg) = &state.pg {
+        let norm_key = item
+            .title
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect::<String>()
+            .split('_')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("_");
         let _ = pg
             .save_override(
                 &item.id,
+                Some(&norm_key),
+                Some(item.chat_id),
+                Some(item.message_id),
                 &req.title,
                 &item.year,
                 item.language.as_deref(),
@@ -861,7 +922,15 @@ async fn override_item(
         let _ = state.db.upsert_item(&item);
     }
 
-    (StatusCode::OK, Json(json!({ "ok": true, "item": item })))
+    (StatusCode::OK, Json(json!({ "ok": true, "locked": true, "item": item })))
+}
+
+async fn list_overrides(State(state): State<AppState>) -> impl IntoResponse {
+    let items = match &state.pg {
+        Some(pg) => pg.list_overrides().await,
+        None => Vec::new(),
+    };
+    Json(json!({ "ok": true, "count": items.len(), "overrides": items }))
 }
 
 async fn delete_item(

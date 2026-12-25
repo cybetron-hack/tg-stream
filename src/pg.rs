@@ -8,6 +8,20 @@ pub struct PgCatalog {
     pool: PgPool,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MetadataOverride {
+    pub item_id: String,
+    pub normalized_key: Option<String>,
+    pub chat_id: Option<i64>,
+    pub message_id: Option<i64>,
+    pub title: String,
+    pub year: String,
+    pub language: Option<String>,
+    pub tmdb_id: Option<u64>,
+    pub is_series: bool,
+    pub locked: bool,
+}
+
 impl PgCatalog {
     pub async fn connect(database_url: &str) -> Result<Self, sqlx::Error> {
         let pool = PgPoolOptions::new()
@@ -70,6 +84,9 @@ impl PgCatalog {
     pub async fn save_override(
         &self,
         item_id: &str,
+        normalized_key: Option<&str>,
+        chat_id: Option<i64>,
+        message_id: Option<i64>,
         title: &str,
         year: &str,
         language: Option<&str>,
@@ -79,29 +96,44 @@ impl PgCatalog {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS metadata_overrides (
                item_id TEXT PRIMARY KEY,
+               normalized_key TEXT,
+               chat_id BIGINT,
+               message_id BIGINT,
                title TEXT NOT NULL,
                year TEXT NOT NULL,
                language TEXT,
                tmdb_id BIGINT,
                is_series BOOLEAN NOT NULL DEFAULT FALSE,
+               locked BOOLEAN NOT NULL DEFAULT TRUE,
                updated_at BIGINT NOT NULL
              )",
         )
         .execute(&self.pool)
         .await?;
+        let _ = sqlx::query("ALTER TABLE metadata_overrides ADD COLUMN IF NOT EXISTS normalized_key TEXT").execute(&self.pool).await;
+        let _ = sqlx::query("ALTER TABLE metadata_overrides ADD COLUMN IF NOT EXISTS chat_id BIGINT").execute(&self.pool).await;
+        let _ = sqlx::query("ALTER TABLE metadata_overrides ADD COLUMN IF NOT EXISTS message_id BIGINT").execute(&self.pool).await;
+        let _ = sqlx::query("ALTER TABLE metadata_overrides ADD COLUMN IF NOT EXISTS locked BOOLEAN NOT NULL DEFAULT TRUE").execute(&self.pool).await;
 
         sqlx::query(
-            "INSERT INTO metadata_overrides (item_id, title, year, language, tmdb_id, is_series, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, EXTRACT(EPOCH FROM NOW())::BIGINT)
+            "INSERT INTO metadata_overrides (item_id, normalized_key, chat_id, message_id, title, year, language, tmdb_id, is_series, locked, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE, EXTRACT(EPOCH FROM NOW())::BIGINT)
              ON CONFLICT(item_id) DO UPDATE SET
+               normalized_key = COALESCE(EXCLUDED.normalized_key, metadata_overrides.normalized_key),
+               chat_id = COALESCE(EXCLUDED.chat_id, metadata_overrides.chat_id),
+               message_id = COALESCE(EXCLUDED.message_id, metadata_overrides.message_id),
                title = EXCLUDED.title,
                year = EXCLUDED.year,
                language = EXCLUDED.language,
                tmdb_id = EXCLUDED.tmdb_id,
                is_series = EXCLUDED.is_series,
+               locked = TRUE,
                updated_at = EXCLUDED.updated_at",
         )
         .bind(item_id)
+        .bind(normalized_key)
+        .bind(chat_id)
+        .bind(message_id)
         .bind(title)
         .bind(year)
         .bind(language)
@@ -110,6 +142,34 @@ impl PgCatalog {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn list_overrides(&self) -> Vec<MetadataOverride> {
+        let Ok(rows) = sqlx::query(
+            "SELECT item_id, normalized_key, chat_id, message_id, title, year, language, tmdb_id, is_series, COALESCE(locked, TRUE) AS locked
+             FROM metadata_overrides",
+        )
+        .fetch_all(&self.pool)
+        .await
+        else {
+            return Vec::new();
+        };
+        rows.into_iter()
+            .filter_map(|r| {
+                Some(MetadataOverride {
+                    item_id: r.try_get("item_id").ok()?,
+                    normalized_key: r.try_get("normalized_key").ok().flatten(),
+                    chat_id: r.try_get("chat_id").ok().flatten(),
+                    message_id: r.try_get("message_id").ok().flatten(),
+                    title: r.try_get("title").ok()?,
+                    year: r.try_get("year").ok()?,
+                    language: r.try_get("language").ok().flatten(),
+                    tmdb_id: r.try_get::<Option<i64>, _>("tmdb_id").ok().flatten().map(|v| v as u64),
+                    is_series: r.try_get("is_series").unwrap_or(false),
+                    locked: r.try_get("locked").unwrap_or(true),
+                })
+            })
+            .collect()
     }
 
     pub async fn count_items(&self) -> usize {

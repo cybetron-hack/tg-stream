@@ -65,8 +65,10 @@ pub fn parse_media_meta(raw_name: &str) -> ParsedMediaMeta {
     let mut season: Option<u32> = None;
     let mut episode: Option<u32> = None;
 
-    for tok in &tokens {
-        let lower = tok
+    // Pass 1: Scan ALL tokens for season/episode, year, and language (never break early on year/noise)
+    let mut scan_idx = 0usize;
+    while scan_idx < tokens.len() {
+        let lower = tokens[scan_idx]
             .trim_matches(|c: char| !c.is_alphanumeric())
             .to_ascii_lowercase();
         if language.is_none() && is_language_token(&lower) {
@@ -75,44 +77,59 @@ pub fn parse_media_meta(raw_name: &str) -> ParsedMediaMeta {
         if year.is_none() && lower.len() == 4 && lower.chars().all(|c| c.is_ascii_digit()) {
             if let Ok(y) = lower.parse::<u32>() {
                 if (1900..=2099).contains(&y) {
-                    year = Some(lower);
+                    year = Some(lower.clone());
                 }
             }
         }
+        if season.is_none() || episode.is_none() {
+            if let Some((sec, ep)) = parse_season_episode(&lower) {
+                season = Some(sec);
+                episode = Some(ep);
+            } else if lower == "season" && scan_idx + 1 < tokens.len() {
+                if let Ok(sec) = tokens[scan_idx + 1]
+                    .trim_matches(|c: char| !c.is_alphanumeric())
+                    .parse::<u32>()
+                {
+                    season = Some(sec);
+                    if scan_idx + 3 < tokens.len() {
+                        let next_lbl = tokens[scan_idx + 2]
+                            .trim_matches(|c: char| !c.is_alphanumeric())
+                            .to_ascii_lowercase();
+                        if matches!(next_lbl.as_str(), "ep" | "episode" | "e") {
+                            if let Ok(ep) = tokens[scan_idx + 3]
+                                .trim_matches(|c: char| !c.is_alphanumeric())
+                                .parse::<u32>()
+                            {
+                                episode = Some(ep);
+                            }
+                        }
+                    }
+                }
+            } else if matches!(lower.as_str(), "ep" | "episode") && scan_idx + 1 < tokens.len() {
+                if let Ok(ep) = tokens[scan_idx + 1]
+                    .trim_matches(|c: char| !c.is_alphanumeric())
+                    .parse::<u32>()
+                {
+                    season = Some(season.unwrap_or(1));
+                    episode = Some(ep);
+                }
+            }
+        }
+        scan_idx += 1;
     }
 
+    // Pass 2: Extract clean title tokens strictly before the first delimiter (SxxExx, year, or noise)
     let mut idx = 0usize;
     while idx < tokens.len() {
         let tok = tokens[idx];
         let lower = tok
             .trim_matches(|c: char| !c.is_alphanumeric())
             .to_ascii_lowercase();
-        if let Some((sec, ep)) = parse_season_episode(&lower) {
-            season = Some(sec);
-            episode = Some(ep);
+        if parse_season_episode(&lower).is_some()
+            || lower == "season"
+            || matches!(lower.as_str(), "ep" | "episode")
+        {
             break;
-        }
-        // Handle multi-token formats: "Season 1 Episode 2", "Season 1 Ep 2", "S01 E02", "Ep 05"
-        if lower == "season" && idx + 1 < tokens.len() {
-            if let Ok(sec) = tokens[idx + 1].trim_matches(|c: char| !c.is_alphanumeric()).parse::<u32>() {
-                season = Some(sec);
-                if idx + 3 < tokens.len() {
-                    let next_lbl = tokens[idx + 2].trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
-                    if matches!(next_lbl.as_str(), "ep" | "episode" | "e") {
-                        if let Ok(ep) = tokens[idx + 3].trim_matches(|c: char| !c.is_alphanumeric()).parse::<u32>() {
-                            episode = Some(ep);
-                        }
-                    }
-                }
-                break;
-            }
-        }
-        if matches!(lower.as_str(), "ep" | "episode") && idx + 1 < tokens.len() {
-            if let Ok(ep) = tokens[idx + 1].trim_matches(|c: char| !c.is_alphanumeric()).parse::<u32>() {
-                season = Some(season.unwrap_or(1));
-                episode = Some(ep);
-                break;
-            }
         }
         if lower.len() == 4 && lower.chars().all(|c| c.is_ascii_digit()) {
             if let Ok(y) = lower.parse::<u32>() {
