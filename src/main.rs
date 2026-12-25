@@ -112,6 +112,7 @@ async fn main() {
         .route("/tg-stream/override", post(override_item))
         .route("/tg-stream/overrides", get(list_overrides))
         .route("/tg-stream/auth/login", post(auth_login))
+        .route("/tg-stream/auth/avatar/jishnu.png", get(serve_jishnu_avatar))
         .route("/tg-stream/item/:id", axum::routing::delete(delete_item))
         .route("/tg-stream/trailer/:kind/:tmdb_id", get(get_trailer))
         .route(
@@ -967,12 +968,13 @@ async fn auth_login(
         );
     };
     match pg.verify_login(&email, &password).await {
-        Some((display_name, token)) => (
+        Some((display_name, profile_image_url, token)) => (
             StatusCode::OK,
             Json(json!({
                 "ok": true,
                 "email": email,
                 "display_name": display_name,
+                "profile_image_url": profile_image_url,
                 "token": token,
             })),
         ),
@@ -980,6 +982,18 @@ async fn auth_login(
             StatusCode::UNAUTHORIZED,
             Json(json!({ "ok": false, "error": "Invalid email or password" })),
         ),
+    }
+}
+
+async fn serve_jishnu_avatar() -> impl IntoResponse {
+    match tokio::fs::read("/usr/local/share/profile_jishnu.png").await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "image/png")],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "avatar not found").into_response(),
     }
 }
 

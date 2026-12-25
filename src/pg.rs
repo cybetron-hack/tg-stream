@@ -51,7 +51,8 @@ impl PgCatalog {
             "CREATE TABLE IF NOT EXISTS users (
                email TEXT PRIMARY KEY,
                password_hash TEXT NOT NULL,
-               display_name TEXT NOT NULL DEFAULT 'Jishnu PG',
+               display_name TEXT NOT NULL DEFAULT 'Jishnu P G',
+               profile_image_url TEXT,
                auth_token TEXT,
                created_at BIGINT NOT NULL,
                updated_at BIGINT NOT NULL
@@ -59,15 +60,22 @@ impl PgCatalog {
         )
         .execute(&self.pool)
         .await?;
+        let _ = sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_image_url TEXT")
+            .execute(&self.pool)
+            .await;
 
         let seed_hash = crate::pg::hash_password("jishnupg2005@gmail.com", "Jishnu2005");
+        let default_avatar = "https://tg-stream-ml2y.onrender.com/tg-stream/auth/avatar/jishnu.png";
         sqlx::query(
-            "INSERT INTO users (email, password_hash, display_name, created_at, updated_at)
-             VALUES ($1, $2, 'Jishnu PG', EXTRACT(EPOCH FROM NOW())::BIGINT, EXTRACT(EPOCH FROM NOW())::BIGINT)
-             ON CONFLICT(email) DO NOTHING",
+            "INSERT INTO users (email, password_hash, display_name, profile_image_url, created_at, updated_at)
+             VALUES ($1, $2, 'Jishnu P G', $3, EXTRACT(EPOCH FROM NOW())::BIGINT, EXTRACT(EPOCH FROM NOW())::BIGINT)
+             ON CONFLICT(email) DO UPDATE SET
+               display_name = 'Jishnu P G',
+               profile_image_url = COALESCE(users.profile_image_url, EXCLUDED.profile_image_url)",
         )
         .bind("jishnupg2005@gmail.com")
         .bind(seed_hash)
+        .bind(default_avatar)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -78,11 +86,11 @@ impl PgCatalog {
         &self,
         email: &str,
         password: &str,
-    ) -> Option<(String, String)> {
+    ) -> Option<(String, Option<String>, String)> {
         let norm_email = email.trim().to_ascii_lowercase();
         let expected_hash = crate::pg::hash_password(&norm_email, password);
         let row = sqlx::query(
-            "SELECT password_hash, display_name FROM users WHERE LOWER(email) = $1",
+            "SELECT password_hash, display_name, profile_image_url FROM users WHERE LOWER(email) = $1",
         )
         .bind(&norm_email)
         .fetch_optional(&self.pool)
@@ -94,7 +102,8 @@ impl PgCatalog {
         }
         let display_name: String = row
             .try_get("display_name")
-            .unwrap_or_else(|_| "Jishnu PG".to_string());
+            .unwrap_or_else(|_| "Jishnu P G".to_string());
+        let profile_image_url: Option<String> = row.try_get("profile_image_url").ok().flatten();
         let token = format!(
             "atv_{:x}_{:x}",
             std::time::SystemTime::now()
@@ -110,7 +119,7 @@ impl PgCatalog {
         .bind(&norm_email)
         .execute(&self.pool)
         .await;
-        Some((display_name, token))
+        Some((display_name, profile_image_url, token))
     }
 
     pub async fn upsert_item(&self, item: &CatalogItem) -> Result<(), sqlx::Error> {
