@@ -111,6 +111,7 @@ async fn main() {
         .route("/tg-stream/filenames", get(list_filenames))
         .route("/tg-stream/override", post(override_item))
         .route("/tg-stream/overrides", get(list_overrides))
+        .route("/tg-stream/auth/login", post(auth_login))
         .route("/tg-stream/item/:id", axum::routing::delete(delete_item))
         .route("/tg-stream/trailer/:kind/:tmdb_id", get(get_trailer))
         .route(
@@ -939,6 +940,47 @@ async fn list_overrides(State(state): State<AppState>) -> impl IntoResponse {
         None => Vec::new(),
     };
     Json(json!({ "ok": true, "count": items.len(), "overrides": items }))
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginRequest {
+    email: String,
+    password: String,
+}
+
+async fn auth_login(
+    State(state): State<AppState>,
+    Json(req): Json<LoginRequest>,
+) -> impl IntoResponse {
+    let email = req.email.trim().to_ascii_lowercase();
+    let password = req.password;
+    if email.is_empty() || password.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Email and password are required" })),
+        );
+    }
+    let Some(pg) = &state.pg else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "Database unavailable" })),
+        );
+    };
+    match pg.verify_login(&email, &password).await {
+        Some((display_name, token)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "email": email,
+                "display_name": display_name,
+                "token": token,
+            })),
+        ),
+        None => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Invalid email or password" })),
+        ),
+    }
 }
 
 async fn delete_item(

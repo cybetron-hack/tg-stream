@@ -1,6 +1,18 @@
 use crate::db::{ReviewEntry, WatchProgress};
 use crate::models::CatalogItem;
 use sqlx::{postgres::PgPoolOptions, PgPool, Row};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+/// Deterministic salted password hash (hex) without extra Cargo crate downloads.
+pub fn hash_password(email: &str, password: &str) -> String {
+    let salt = "appletv_clone_v1_salt";
+    let mut h1 = DefaultHasher::new();
+    format!("{salt}:{}:{}", email.trim().to_ascii_lowercase(), password).hash(&mut h1);
+    let mut h2 = DefaultHasher::new();
+    format!("{password}:{salt}:{}", email.trim().to_ascii_lowercase()).hash(&mut h2);
+    format!("{:016x}{:016x}", h1.finish(), h2.finish())
+}
 
 /// Supabase / Postgres persistent catalog backing apex-tg-rust on Render.
 #[derive(Clone)]
@@ -28,7 +40,77 @@ impl PgCatalog {
             .max_connections(5)
             .connect(database_url)
             .await?;
-        Ok(Self { pool })
+        let this = Self { pool };
+        let _ = this.init_users_table().await;
+        Ok(this)
+    }
+
+    /// Creates the `users` table and seeds the default account (hashed password, never plaintext).
+    pub async fn init_users_table(&self) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS users (
+               email TEXT PRIMARY KEY,
+               password_hash TEXT NOT NULL,
+               display_name TEXT NOT NULL DEFAULT 'Jishnu PG',
+               auth_token TEXT,
+               created_at BIGINT NOT NULL,
+               updated_at BIGINT NOT NULL
+             )",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        let seed_hash = crate::pg::hash_password("jishnupg2005@gmail.com", "Jishnu2005");
+        sqlx::query(
+            "INSERT INTO users (email, password_hash, display_name, created_at, updated_at)
+             VALUES ($1, $2, 'Jishnu PG', EXTRACT(EPOCH FROM NOW())::BIGINT, EXTRACT(EPOCH FROM NOW())::BIGINT)
+             ON CONFLICT(email) DO NOTHING",
+        )
+        .bind("jishnupg2005@gmail.com")
+        .bind(seed_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Verifies email + password against Supabase `users`, issuing a fresh persistent token on success.
+    pub async fn verify_login(
+        &self,
+        email: &str,
+        password: &str,
+    ) -> Option<(String, String)> {
+        let norm_email = email.trim().to_ascii_lowercase();
+        let expected_hash = crate::pg::hash_password(&norm_email, password);
+        let row = sqlx::query(
+            "SELECT password_hash, display_name FROM users WHERE LOWER(email) = $1",
+        )
+        .bind(&norm_email)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()??;
+        let stored_hash: String = row.try_get("password_hash").ok()?;
+        if stored_hash != expected_hash {
+            return None;
+        }
+        let display_name: String = row
+            .try_get("display_name")
+            .unwrap_or_else(|_| "Jishnu PG".to_string());
+        let token = format!(
+            "atv_{:x}_{:x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+            hash_password(&norm_email, &stored_hash).len()
+        );
+        let _ = sqlx::query(
+            "UPDATE users SET auth_token = $1, updated_at = EXTRACT(EPOCH FROM NOW())::BIGINT WHERE LOWER(email) = $2",
+        )
+        .bind(&token)
+        .bind(&norm_email)
+        .execute(&self.pool)
+        .await;
+        Some((display_name, token))
     }
 
     pub async fn upsert_item(&self, item: &CatalogItem) -> Result<(), sqlx::Error> {
