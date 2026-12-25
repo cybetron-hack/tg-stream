@@ -710,6 +710,82 @@ async fn fetch_tmdb_fallback(
     })
 }
 
+/// Directly fetches an exact TMDB movie or TV series by its numeric TMDB ID.
+pub async fn fetch_tmdb_by_id(
+    client: &reqwest::Client,
+    kind: &str,
+    tmdb_id: u64,
+    api_key: &str,
+) -> Option<ResolvedMetadata> {
+    let is_bearer = api_key.trim().starts_with("eyJ");
+    let url = if is_bearer {
+        format!("https://api.themoviedb.org/3/{kind}/{tmdb_id}?append_to_response=credits")
+    } else {
+        format!(
+            "https://api.themoviedb.org/3/{kind}/{tmdb_id}?api_key={}&append_to_response=credits",
+            api_key.trim()
+        )
+    };
+    let req = if is_bearer {
+        client.get(&url).bearer_auth(api_key.trim())
+    } else {
+        client.get(&url)
+    };
+    let resp = req.send().await.ok()?;
+    let json: serde_json::Value = resp.json().await.ok()?;
+    if json.get("id").is_none() {
+        return None;
+    }
+
+    let title = json
+        .get("title")
+        .or_else(|| json.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let year = json
+        .get("release_date")
+        .or_else(|| json.get("first_air_date"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.get(..4))
+        .unwrap_or("2025")
+        .to_string();
+    let rating = json
+        .get("vote_average")
+        .and_then(|v| v.as_f64())
+        .filter(|r| *r > 0.0)
+        .map(|r| format!("{r:.1}"))
+        .unwrap_or_else(|| "NR".to_string());
+    let overview = json
+        .get("overview")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let poster_url = json
+        .get("poster_path")
+        .and_then(|v| v.as_str())
+        .map(|p| format!("https://image.tmdb.org/t/p/w780{p}"));
+    let backdrop_url = json
+        .get("backdrop_path")
+        .and_then(|v| v.as_str())
+        .map(|p| format!("https://image.tmdb.org/t/p/w1280{p}"));
+    let (runtime, cast) = fetch_tmdb_details_and_cast(client, kind, tmdb_id, api_key).await;
+
+    Some(ResolvedMetadata {
+        title,
+        year,
+        rating,
+        overview,
+        runtime,
+        cast,
+        imdb_id: json.get("imdb_id").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        tmdb_id: Some(tmdb_id),
+        poster_url,
+        backdrop_url,
+        source: "tmdb_override".to_string(),
+    })
+}
+
 async fn fetch_tmdb_details_and_cast(
     client: &reqwest::Client,
     kind: &str,

@@ -59,6 +59,59 @@ impl PgCatalog {
         Ok(())
     }
 
+    pub async fn delete_item(&self, id: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM media_items WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn save_override(
+        &self,
+        item_id: &str,
+        title: &str,
+        year: &str,
+        language: Option<&str>,
+        tmdb_id: Option<u64>,
+        is_series: bool,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS metadata_overrides (
+               item_id TEXT PRIMARY KEY,
+               title TEXT NOT NULL,
+               year TEXT NOT NULL,
+               language TEXT,
+               tmdb_id BIGINT,
+               is_series BOOLEAN NOT NULL DEFAULT FALSE,
+               updated_at BIGINT NOT NULL
+             )",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO metadata_overrides (item_id, title, year, language, tmdb_id, is_series, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, EXTRACT(EPOCH FROM NOW())::BIGINT)
+             ON CONFLICT(item_id) DO UPDATE SET
+               title = EXCLUDED.title,
+               year = EXCLUDED.year,
+               language = EXCLUDED.language,
+               tmdb_id = EXCLUDED.tmdb_id,
+               is_series = EXCLUDED.is_series,
+               updated_at = EXCLUDED.updated_at",
+        )
+        .bind(item_id)
+        .bind(title)
+        .bind(year)
+        .bind(language)
+        .bind(tmdb_id.map(|v| v as i64))
+        .bind(is_series)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn count_items(&self) -> usize {
         sqlx::query("SELECT COUNT(*)::BIGINT AS c FROM media_items")
             .fetch_one(&self.pool)

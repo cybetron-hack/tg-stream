@@ -109,6 +109,8 @@ async fn main() {
         .route("/tg-stream/reindex", post(start_reindex))
         .route("/tg-stream/reindex/status", get(reindex_status))
         .route("/tg-stream/filenames", get(list_filenames))
+        .route("/tg-stream/override", post(override_item))
+        .route("/tg-stream/item/:id", axum::routing::delete(delete_item))
         .route("/tg-stream/trailer/:kind/:tmdb_id", get(get_trailer))
         .route(
             "/tg-stream/stream/:chat_id/:message_id/video.mp4",
@@ -734,6 +736,115 @@ async fn list_filenames(
         }
     }
     (StatusCode::OK, Json(json!({ "ok": true, "count": files.len(), "files": files })))
+}
+
+#[derive(Debug, Deserialize)]
+struct OverrideRequest {
+    id: String,
+    title: String,
+    year: Option<String>,
+    language: Option<String>,
+    tmdb_id: Option<u64>,
+    is_series: Option<bool>,
+}
+
+/// User-driven "Fix Match" override: saves to metadata_overrides and updates media_items
+/// with exact TMDB details while preserving Telegram stream URLs and episodes.
+async fn override_item(
+    State(state): State<AppState>,
+    Json(req): Json<OverrideRequest>,
+) -> impl IntoResponse {
+    let Some(tmdb_key) = state.config.tmdb_api_key.as_deref() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "TMDB_API_KEY not configured" })),
+        );
+    };
+
+    let items = match &state.pg {
+        Some(pg) => pg.list_items().await,
+        None => state.db.list_items().unwrap_or_default(),
+    };
+    let Some(mut item) = items.into_iter().find(|it| it.id == req.id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Item not found" })),
+        );
+    };
+
+    let is_series = req
+        .is_series
+        .unwrap_or_else(|| item.genre.eq_ignore_ascii_case("Series") || item.episodes.len() > 1);
+    let kind = if is_series { "tv" } else { "movie" };
+
+    let resolved = if let Some(tid) = req.tmdb_id {
+        metadata::fetch_tmdb_by_id(&state.http, kind, tid, tmdb_key).await
+    } else {
+        let mut parsed = parse_media_meta(&req.title);
+        parsed.title = req.title.clone();
+        parsed.year = req.year.clone().filter(|s| !s.trim().is_empty());
+        parsed.language = req.language.clone().filter(|s| !s.trim().is_empty());
+        parsed.is_series = is_series;
+        Some(resolve_imdb_then_tmdb(&state.http, &parsed, Some(tmdb_key)).await)
+    };
+
+    let Some(res) = resolved else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": "Could not resolve TMDB match" })),
+        );
+    };
+
+    item.title = if !res.title.is_empty() { res.title } else { req.title.clone() };
+    item.year = res.year;
+    item.genre = if is_series { "Series".to_string() } else { "Movie".to_string() };
+    item.eyebrow = format!("TELEGRAM · {}", if is_series { "SERIES" } else { "MOVIE" });
+    item.rating = res.rating;
+    item.overview = res.overview;
+    item.runtime = res.runtime;
+    item.cast = res.cast;
+    item.language = req.language.clone().filter(|s| !s.trim().is_empty());
+    if res.imdb_id.is_some() {
+        item.imdb_id = res.imdb_id;
+    }
+    if res.tmdb_id.is_some() {
+        item.tmdb_id = res.tmdb_id;
+    }
+    if res.poster_url.is_some() {
+        item.poster_url = res.poster_url;
+    }
+    if res.backdrop_url.is_some() {
+        item.backdrop_url = res.backdrop_url;
+    }
+    item.metadata_source = "manual_override".to_string();
+
+    if let Some(pg) = &state.pg {
+        let _ = pg
+            .save_override(
+                &item.id,
+                &req.title,
+                &item.year,
+                item.language.as_deref(),
+                item.tmdb_id,
+                is_series,
+            )
+            .await;
+        let _ = pg.upsert_item(&item).await;
+    } else {
+        let _ = state.db.upsert_item(&item);
+    }
+
+    (StatusCode::OK, Json(json!({ "ok": true, "item": item })))
+}
+
+async fn delete_item(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Some(pg) = &state.pg {
+        let _ = pg.delete_item(&id).await;
+    }
+    (StatusCode::OK, Json(json!({ "ok": true, "deleted": id })))
 }
 
 async fn reconcile(
