@@ -313,6 +313,9 @@ async fn telegram_webhook(
         chat_id: msg.chat.id,
         message_id: msg.message_id,
         stream_url: stream_url.clone(),
+        overview: None,
+        thumbnail_url: None,
+        air_date: None,
     };
 
     let existing_items = match &state.pg {
@@ -705,6 +708,9 @@ async fn start_reindex(
                         chat_id,
                         message_id: msg_id,
                         stream_url: stream_url.clone(),
+                        overview: None,
+                        thumbnail_url: None,
+                        air_date: None,
                     });
                     list.sort_by_key(|ep| (ep.season, ep.number));
                     list.clone()
