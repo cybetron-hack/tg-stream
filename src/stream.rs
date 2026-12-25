@@ -475,7 +475,12 @@ impl MtprotoStreamer {
         let status = StatusCode::from_u16(upstream.status().as_u16())
             .unwrap_or(StatusCode::BAD_GATEWAY);
         let up_headers = upstream.headers().clone();
-        let byte_stream = upstream.bytes_stream();
+        let byte_stream = futures_util::stream::unfold(upstream, |mut resp| async move {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => Some((Ok::<_, std::convert::Infallible>(chunk), resp)),
+                _ => None,
+            }
+        });
         let mut resp = Response::new(Body::from_stream(byte_stream));
         *resp.status_mut() = status;
         let headers = resp.headers_mut();
