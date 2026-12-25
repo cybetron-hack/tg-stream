@@ -727,6 +727,80 @@ async fn fetch_tmdb_fallback(
     })
 }
 
+#[derive(Debug, Clone)]
+pub struct TmdbEpisodeMeta {
+    pub title: String,
+    pub overview: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub air_date: Option<String>,
+}
+
+/// Fetches full episode metadata (title, overview, still thumbnail, air date) for a TV season from TMDB.
+pub async fn fetch_tmdb_season_details(
+    client: &reqwest::Client,
+    tmdb_id: u64,
+    season: u32,
+    api_key: &str,
+) -> std::collections::HashMap<u32, TmdbEpisodeMeta> {
+    let mut map = std::collections::HashMap::new();
+    let is_bearer = api_key.trim().starts_with("eyJ");
+    let url = if is_bearer {
+        format!("https://api.themoviedb.org/3/tv/{tmdb_id}/season/{season}")
+    } else {
+        format!(
+            "https://api.themoviedb.org/3/tv/{tmdb_id}/season/{season}?api_key={}",
+            api_key.trim()
+        )
+    };
+    let req = if is_bearer {
+        client.get(&url).bearer_auth(api_key.trim())
+    } else {
+        client.get(&url)
+    };
+    let Ok(resp) = req.send().await else {
+        return map;
+    };
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return map;
+    };
+    if let Some(arr) = json.get("episodes").and_then(|v| v.as_array()) {
+        for ep in arr {
+            if let Some(num) = ep.get("episode_number").and_then(|v| v.as_u64()) {
+                let title = ep
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("Episode {num}"));
+                let overview = ep
+                    .get("overview")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let thumbnail_url = ep
+                    .get("still_path")
+                    .and_then(|v| v.as_str())
+                    .map(|p| format!("https://image.tmdb.org/t/p/w500{p}"));
+                let air_date = ep
+                    .get("air_date")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                map.insert(
+                    num as u32,
+                    TmdbEpisodeMeta {
+                        title,
+                        overview,
+                        thumbnail_url,
+                        air_date,
+                    },
+                );
+            }
+        }
+    }
+    map
+}
+
 /// Fetches all real episode titles for a TV season from TMDB (`GET /3/tv/{id}/season/{season}`).
 pub async fn fetch_tmdb_season_titles(
     client: &reqwest::Client,

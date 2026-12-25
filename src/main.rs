@@ -1106,28 +1106,27 @@ async fn enrich_history(State(state): State<AppState>) -> impl IntoResponse {
                 updated = true;
             }
         }
-        // Fill real TMDB episode titles for any series episode still named "Episode N"
+        // Fill real TMDB episode titles, descriptions, still thumbnails, and air dates for every series episode
         if !item.episodes.is_empty() {
             if let (Some(tid), Some(api_key)) = (item.tmdb_id, tmdb_key) {
                 let mut season_cache =
-                    std::collections::HashMap::<u32, std::collections::HashMap<u32, String>>::new();
+                    std::collections::HashMap::<u32, std::collections::HashMap<u32, metadata::TmdbEpisodeMeta>>::new();
                 for ep in item.episodes.iter_mut() {
-                    let is_placeholder = ep.title.trim().is_empty()
-                        || ep.title.trim().eq_ignore_ascii_case(&format!("Episode {}", ep.number));
-                    if is_placeholder {
-                        if !season_cache.contains_key(&ep.season) {
-                            let titles =
-                                metadata::fetch_tmdb_season_titles(&state.http, tid, ep.season, api_key)
-                                    .await;
-                            season_cache.insert(ep.season, titles);
-                        }
-                        if let Some(real_title) = season_cache
-                            .get(&ep.season)
-                            .and_then(|m| m.get(&ep.number))
-                        {
-                            ep.title = real_title.clone();
-                            updated = true;
-                        }
+                    if !season_cache.contains_key(&ep.season) {
+                        let details =
+                            metadata::fetch_tmdb_season_details(&state.http, tid, ep.season, api_key)
+                                .await;
+                        season_cache.insert(ep.season, details);
+                    }
+                    if let Some(meta) = season_cache
+                        .get(&ep.season)
+                        .and_then(|m| m.get(&ep.number))
+                    {
+                        ep.title = meta.title.clone();
+                        ep.overview = meta.overview.clone();
+                        ep.thumbnail_url = meta.thumbnail_url.clone();
+                        ep.air_date = meta.air_date.clone();
+                        updated = true;
                     }
                 }
             }
