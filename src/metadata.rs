@@ -871,11 +871,21 @@ pub async fn fetch_tmdb_watch_provider(
     let json: serde_json::Value = req.send().await.ok()?.json().await.ok()?;
     let reg = json.get("results")?.get(region)?;
     for bucket in ["flatrate", "rent", "buy"] {
-        if let Some(first) = reg.get(bucket).and_then(|v| v.as_array()).and_then(|a| a.first()) {
-            let name = first.get("provider_name").and_then(|v| v.as_str())?;
-            let logo = first.get("logo_path").and_then(|v| v.as_str())?;
-            if !name.is_empty() && !logo.is_empty() {
-                return Some((name.to_string(), format!("https://image.tmdb.org/t/p/w92{logo}")));
+        if let Some(arr) = reg.get(bucket).and_then(|v| v.as_array()) {
+            // Prefer standalone primary network logos (e.g. "Max", "Apple TV+", "Netflix") over combined "... Channel" badges
+            let pick = arr
+                .iter()
+                .find(|entry| {
+                    let n = entry.get("provider_name").and_then(|v| v.as_str()).unwrap_or("");
+                    !n.contains("Channel") && !n.contains("with Ads")
+                })
+                .or_else(|| arr.first());
+            if let Some(first) = pick {
+                let name = first.get("provider_name").and_then(|v| v.as_str())?;
+                let logo = first.get("logo_path").and_then(|v| v.as_str())?;
+                if !name.is_empty() && !logo.is_empty() {
+                    return Some((name.to_string(), format!("https://image.tmdb.org/t/p/w92{logo}")));
+                }
             }
         }
     }
