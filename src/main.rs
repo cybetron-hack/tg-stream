@@ -994,7 +994,23 @@ async fn enrich_history(State(state): State<AppState>) -> impl IntoResponse {
         if item.genre.eq_ignore_ascii_case("Series") || item.episodes.len() > 1 {
             parsed.is_series = true;
         }
-        let resolved = resolve_imdb_then_tmdb(&state.http, &parsed, tmdb_key).await;
+        let resolved = if item.metadata_source == "manual_override" && item.tmdb_id.is_some() {
+            let tid = item.tmdb_id.unwrap();
+            let kind = if item.genre.starts_with("Series") || !item.episodes.is_empty() {
+                "tv"
+            } else {
+                "movie"
+            };
+            match metadata::fetch_tmdb_by_id(&state.http, kind, tid, tmdb_key.unwrap()).await {
+                Some(mut r) => {
+                    r.source = "manual_override".to_string();
+                    r
+                }
+                None => resolve_imdb_then_tmdb(&state.http, &parsed, tmdb_key).await,
+            }
+        } else {
+            resolve_imdb_then_tmdb(&state.http, &parsed, tmdb_key).await
+        };
 
         let mut updated = false;
         if !resolved.overview.contains("Add TMDB_API_KEY") && !resolved.overview.trim().is_empty() {
