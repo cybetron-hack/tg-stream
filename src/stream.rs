@@ -49,24 +49,43 @@ impl MtprotoStreamer {
         bot_token: String,
     ) -> Option<(String, Client)> {
         info!("Connecting grammers MTProto client [{id}]...");
-        let client = match Client::connect(GrammersConfig {
-            session: Session::new(),
-            api_id,
-            api_hash,
-            params: InitParams::default(),
-        })
-        .await
-        {
-            Ok(c) => c,
-            Err(err) => {
+        let connect_res = tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            Client::connect(GrammersConfig {
+                session: Session::new(),
+                api_id,
+                api_hash,
+                params: InitParams::default(),
+            }),
+        )
+        .await;
+        let client = match connect_res {
+            Ok(Ok(c)) => c,
+            Ok(Err(err)) => {
                 warn!("MTProto [{id}] connect failed: {err}");
+                return None;
+            }
+            Err(_) => {
+                warn!("MTProto [{id}] connect timed out after 12s");
                 return None;
             }
         };
 
-        if let Err(err) = client.bot_sign_in(&bot_token).await {
-            warn!("MTProto [{id}] bot_sign_in failed: {err}");
-            return None;
+        let sign_in_res = tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            client.bot_sign_in(&bot_token),
+        )
+        .await;
+        match sign_in_res {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                warn!("MTProto [{id}] bot_sign_in failed: {err}");
+                return None;
+            }
+            Err(_) => {
+                warn!("MTProto [{id}] bot_sign_in timed out after 12s");
+                return None;
+            }
         }
 
         let runner_client = client.clone();
