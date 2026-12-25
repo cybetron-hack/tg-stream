@@ -354,6 +354,8 @@ async fn telegram_webhook(
         tmdb_id: resolved.tmdb_id,
         poster_url: resolved.poster_url,
         backdrop_url: resolved.backdrop_url,
+        provider_name: None,
+        provider_logo_url: None,
         chat_id: msg.chat.id,
         message_id: msg.message_id,
         stream_url,
@@ -737,6 +739,8 @@ async fn start_reindex(
                     tmdb_id: resolved.tmdb_id,
                     poster_url: resolved.poster_url,
                     backdrop_url: resolved.backdrop_url,
+                    provider_name: None,
+                    provider_logo_url: None,
                     chat_id,
                     message_id: msg_id,
                     stream_url,
@@ -1022,6 +1026,13 @@ async fn enrich_history(State(state): State<AppState>) -> impl IntoResponse {
             if !genres.is_empty() {
                 let base = if kind == "tv" { "Series" } else { "Movie" };
                 item.genre = format!("{base} · {}", genres.join(" · "));
+                updated = true;
+            }
+            if let Some((pname, plogo)) =
+                metadata::fetch_tmdb_watch_provider(&state.http, kind, tid, "IN", api_key).await
+            {
+                item.provider_name = Some(pname);
+                item.provider_logo_url = Some(plogo);
                 updated = true;
             }
         }

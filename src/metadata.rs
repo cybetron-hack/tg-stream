@@ -846,6 +846,42 @@ pub async fn fetch_tmdb_by_id(
     })
 }
 
+/// Fetches the primary streaming/watch provider (name + w92 logo URL) for a region (e.g. "IN") from TMDB.
+pub async fn fetch_tmdb_watch_provider(
+    client: &reqwest::Client,
+    kind: &str,
+    tmdb_id: u64,
+    region: &str,
+    api_key: &str,
+) -> Option<(String, String)> {
+    let is_bearer = api_key.trim().starts_with("eyJ");
+    let url = if is_bearer {
+        format!("https://api.themoviedb.org/3/{kind}/{tmdb_id}/watch/providers")
+    } else {
+        format!(
+            "https://api.themoviedb.org/3/{kind}/{tmdb_id}/watch/providers?api_key={}",
+            api_key.trim()
+        )
+    };
+    let req = if is_bearer {
+        client.get(&url).bearer_auth(api_key.trim())
+    } else {
+        client.get(&url)
+    };
+    let json: serde_json::Value = req.send().await.ok()?.json().await.ok()?;
+    let reg = json.get("results")?.get(region)?;
+    for bucket in ["flatrate", "rent", "buy"] {
+        if let Some(first) = reg.get(bucket).and_then(|v| v.as_array()).and_then(|a| a.first()) {
+            let name = first.get("provider_name").and_then(|v| v.as_str())?;
+            let logo = first.get("logo_path").and_then(|v| v.as_str())?;
+            if !name.is_empty() && !logo.is_empty() {
+                return Some((name.to_string(), format!("https://image.tmdb.org/t/p/w92{logo}")));
+            }
+        }
+    }
+    None
+}
+
 /// Fetches up to 2 real TMDB genre names (e.g. ["Comedy", "Action"]) for a movie or TV series.
 pub async fn fetch_tmdb_genres(
     client: &reqwest::Client,

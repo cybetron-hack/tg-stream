@@ -49,6 +49,10 @@ pub struct CatalogItem {
     pub tmdb_id: Option<u64>,
     pub poster_url: Option<String>,
     pub backdrop_url: Option<String>,
+    #[serde(default)]
+    pub provider_name: Option<String>,
+    #[serde(default)]
+    pub provider_logo_url: Option<String>,
     pub chat_id: i64,
     pub message_id: i64,
     pub stream_url: String,
