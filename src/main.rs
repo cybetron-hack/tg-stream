@@ -1028,9 +1028,11 @@ async fn enrich_history(State(state): State<AppState>) -> impl IntoResponse {
                 item.genre = format!("{base} · {}", genres.join(" · "));
                 updated = true;
             }
-            if let Some((pname, plogo)) =
-                metadata::fetch_tmdb_watch_provider(&state.http, kind, tid, "IN", api_key).await
-            {
+            let provider = match metadata::fetch_tmdb_watch_provider(&state.http, kind, tid, "US", api_key).await {
+                Some(p) => Some(p),
+                None => metadata::fetch_tmdb_watch_provider(&state.http, kind, tid, "IN", api_key).await,
+            };
+            if let Some((pname, plogo)) = provider {
                 item.provider_name = Some(pname);
                 item.provider_logo_url = Some(plogo);
                 updated = true;
