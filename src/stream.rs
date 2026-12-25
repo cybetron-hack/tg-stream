@@ -90,7 +90,11 @@ impl MtprotoStreamer {
 
         let runner_client = client.clone();
         tokio::spawn(async move {
-            let _ = runner_client.step().await;
+            loop {
+                if runner_client.step().await.is_err() {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            }
         });
 
         info!("MTProto bot client [{id}] connected and ready");
@@ -214,7 +218,7 @@ impl MtprotoStreamer {
             return Some(hit);
         }
 
-        for attempt in 0..3 {
+        for attempt in 0..6 {
             let client_id = pool
                 .acquire()
                 .or_else(|| clients.keys().next().cloned())?;
@@ -223,10 +227,16 @@ impl MtprotoStreamer {
                 continue;
             };
 
-            let resolved =
-                Self::resolve_media(&client_id, &client, chat_id, message_id, &media_cache).await;
+            let resolved = tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                Self::resolve_media(&client_id, &client, chat_id, message_id, &media_cache),
+            )
+            .await
+            .ok()
+            .flatten();
             let Some((media, _)) = resolved else {
                 pool.release(&client_id);
+                warn!("resolve_media timeout/miss on [{client_id}] (attempt {})", attempt + 1);
                 continue;
             };
 
@@ -236,18 +246,28 @@ impl MtprotoStreamer {
                 .chunk_size(CHUNK_SIZE as i32)
                 .skip_chunks(chunk_idx as i32);
 
-            let res = download.next().await;
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                download.next(),
+            )
+            .await;
             pool.release(&client_id);
 
             match res {
-                Ok(Some(bytes)) => {
+                Ok(Ok(Some(bytes))) => {
                     cache.insert(cache_key, bytes.clone());
                     return Some(bytes);
                 }
-                Ok(None) => return None, // EOF
-                Err(err) => {
+                Ok(Ok(None)) => return None, // EOF
+                Ok(Err(err)) => {
                     warn!(
                         "Chunk {chunk_idx} attempt {} failed on [{client_id}]: {err}",
+                        attempt + 1
+                    );
+                }
+                Err(_) => {
+                    warn!(
+                        "Chunk {chunk_idx} attempt {} timed out (10s) on [{client_id}]",
                         attempt + 1
                     );
                 }
@@ -293,8 +313,14 @@ impl MtprotoStreamer {
         pool.release(&first_cid);
 
         let Some((_media, total_size)) = resolved else {
-            return (StatusCode::NOT_FOUND, "Message or media not found").into_response();
+            return self.proxy_to_user_sidecar(chat_id, message_id, range_header).await;
         };
+
+        // Telegram bot tokens cannot stream files > 2 GB — route directly to USER_SESSION_STRING sidecar
+        if total_size > 2_000_000_000 {
+            info!("Routing >2GB file ({total_size} bytes) to USER_SESSION_STRING sidecar");
+            return self.proxy_to_user_sidecar(chat_id, message_id, range_header).await;
+        }
 
         let (status, start, end, content_range) = match (range_header, total_size) {
             (Some(hdr), size) if size > 0 => match parse_range(hdr, size) {
@@ -422,6 +448,48 @@ impl MtprotoStreamer {
                 headers.insert(header::CONTENT_RANGE, val);
             }
         }
+        resp
+    }
+
+    /// Proxies HTTP Range requests to the internal Python/Pyrogram USER_SESSION_STRING sidecar
+    /// on 127.0.0.1:9099 for > 2 GB files or when bot tokens cannot fetch the message.
+    async fn proxy_to_user_sidecar(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        range_header: Option<&str>,
+    ) -> Response {
+        let url = format!("http://127.0.0.1:9099/stream/{chat_id}/{message_id}");
+        let http = reqwest::Client::new();
+        let mut req = http.get(&url);
+        if let Some(hdr) = range_header {
+            req = req.header(header::RANGE, hdr);
+        }
+        let Ok(upstream) = req.send().await else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "User session sidecar unavailable (set USER_SESSION_STRING)",
+            )
+                .into_response();
+        };
+        let status = StatusCode::from_u16(upstream.status().as_u16())
+            .unwrap_or(StatusCode::BAD_GATEWAY);
+        let up_headers = upstream.headers().clone();
+        let byte_stream = upstream.bytes_stream();
+        let mut resp = Response::new(Body::from_stream(byte_stream));
+        *resp.status_mut() = status;
+        let headers = resp.headers_mut();
+        for key in [
+            header::CONTENT_TYPE,
+            header::CONTENT_LENGTH,
+            header::CONTENT_RANGE,
+            header::ACCEPT_RANGES,
+        ] {
+            if let Some(val) = up_headers.get(&key) {
+                headers.insert(key, val.clone());
+            }
+        }
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-transform"));
         resp
     }
 }
