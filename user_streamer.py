@@ -10,11 +10,16 @@ CHANNEL_USERNAME = os.environ.get("TELEGRAM_CHANNEL_USERNAME", "jellyfinx").lstr
 CHUNK_SIZE = 1024 * 1024  # 1 MiB
 
 app_client: Client | None = None
+startup_error: str | None = None
 
 
 async def on_startup(app: web.Application) -> None:
-    global app_client
-    if API_ID and API_HASH and SESSION_STRING:
+    global app_client, startup_error
+    if not (API_ID and API_HASH and SESSION_STRING):
+        startup_error = f"missing env: api_id={bool(API_ID)} api_hash={bool(API_HASH)} session={bool(SESSION_STRING)}"
+        print(f"Pyrogram sidecar NOT started: {startup_error}", flush=True)
+        return
+    try:
         app_client = Client(
             "user_sidecar",
             api_id=API_ID,
@@ -24,6 +29,10 @@ async def on_startup(app: web.Application) -> None:
         )
         await app_client.start()
         print("Pyrogram USER_SESSION_STRING sidecar connected on 127.0.0.1:9099", flush=True)
+    except Exception as exc:
+        app_client = None
+        startup_error = f"{type(exc).__name__}: {exc}"
+        print(f"Pyrogram sidecar FAILED to start: {startup_error}", flush=True)
 
 
 async def on_cleanup(app: web.Application) -> None:
@@ -34,7 +43,7 @@ async def on_cleanup(app: web.Application) -> None:
 
 async def stream_handler(request: web.Request) -> web.StreamResponse:
     if app_client is None:
-        return web.Response(status=503, text="USER_SESSION_STRING not configured")
+        return web.Response(status=503, text=startup_error or "USER_SESSION_STRING not configured")
 
     message_id = int(request.match_info["message_id"])
     msg = await app_client.get_messages(CHANNEL_USERNAME, message_id)
