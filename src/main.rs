@@ -1011,6 +1011,20 @@ async fn enrich_history(State(state): State<AppState>) -> impl IntoResponse {
             item.tmdb_id = resolved.tmdb_id;
             updated = true;
         }
+        // Populate real TMDB theme genres (e.g. "Movie · Comedy · Action" / "Series · Thriller · Drama")
+        if let (Some(tid), Some(api_key)) = (item.tmdb_id, tmdb_key) {
+            let kind = if item.genre.starts_with("Series") || !item.episodes.is_empty() {
+                "tv"
+            } else {
+                "movie"
+            };
+            let genres = metadata::fetch_tmdb_genres(&state.http, kind, tid, api_key).await;
+            if !genres.is_empty() {
+                let base = if kind == "tv" { "Series" } else { "Movie" };
+                item.genre = format!("{base} · {}", genres.join(" · "));
+                updated = true;
+            }
+        }
         // Fill real TMDB episode titles for any series episode still named "Episode N"
         if !item.episodes.is_empty() {
             if let (Some(tid), Some(api_key)) = (item.tmdb_id, tmdb_key) {

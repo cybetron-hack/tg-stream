@@ -846,6 +846,46 @@ pub async fn fetch_tmdb_by_id(
     })
 }
 
+/// Fetches up to 2 real TMDB genre names (e.g. ["Comedy", "Action"]) for a movie or TV series.
+pub async fn fetch_tmdb_genres(
+    client: &reqwest::Client,
+    kind: &str,
+    tmdb_id: u64,
+    api_key: &str,
+) -> Vec<String> {
+    let is_bearer = api_key.trim().starts_with("eyJ");
+    let url = if is_bearer {
+        format!("https://api.themoviedb.org/3/{kind}/{tmdb_id}")
+    } else {
+        format!(
+            "https://api.themoviedb.org/3/{kind}/{tmdb_id}?api_key={}",
+            api_key.trim()
+        )
+    };
+    let req = if is_bearer {
+        client.get(&url).bearer_auth(api_key.trim())
+    } else {
+        client.get(&url)
+    };
+    let Ok(resp) = req.send().await else {
+        return Vec::new();
+    };
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    json.get("genres")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| g.get("name").and_then(|n| n.as_str()))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .take(2)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 async fn fetch_tmdb_details_and_cast(
     client: &reqwest::Client,
     kind: &str,
