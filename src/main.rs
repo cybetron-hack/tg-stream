@@ -896,11 +896,9 @@ async fn override_item(
         item.tmdb_id = res.tmdb_id;
     }
     if res.poster_url.is_some() {
-        item.poster_url = res.poster_url;
+        item.poster_url = res.poster_url.clone();
     }
-    if res.backdrop_url.is_some() {
-        item.backdrop_url = res.backdrop_url;
-    }
+    item.backdrop_url = res.backdrop_url.or(res.poster_url);
     item.metadata_source = "manual_override".to_string();
 
     if let Some(pg) = &state.pg {
