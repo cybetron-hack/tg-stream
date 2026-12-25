@@ -542,6 +542,8 @@ async fn start_reindex(
 
         let mut seen_movies = std::collections::HashSet::<String>::new();
         let mut series_eps = std::collections::HashMap::<String, Vec<EpisodeItem>>::new();
+        let mut season_titles_cache =
+            std::collections::HashMap::<(u64, u32), std::collections::HashMap<u32, String>>::new();
         let mut batch_start = start_id;
         while batch_start <= end_id {
             let batch_end = (batch_start + 99).min(end_id);
@@ -626,10 +628,28 @@ async fn start_reindex(
                         REINDEX_DEDUPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         continue;
                     }
+                    let real_ep_title = if let (Some(tid), Some(api_key)) =
+                        (resolved.tmdb_id, state.config.tmdb_api_key.as_deref())
+                    {
+                        let cache_key = (tid, s);
+                        if !season_titles_cache.contains_key(&cache_key) {
+                            let titles =
+                                metadata::fetch_tmdb_season_titles(&state.http, tid, s, api_key)
+                                    .await;
+                            season_titles_cache.insert(cache_key, titles);
+                        }
+                        season_titles_cache
+                            .get(&cache_key)
+                            .and_then(|m| m.get(&e))
+                            .cloned()
+                            .unwrap_or_else(|| format!("Episode {e}"))
+                    } else {
+                        format!("Episode {e}")
+                    };
                     list.push(EpisodeItem {
                         season: s,
                         number: e,
-                        title: format!("Episode {e}"),
+                        title: real_ep_title,
                         duration: doc
                             .duration()
                             .map(|d| format!("{} min", ((d / 60.0) as u64).max(1)))

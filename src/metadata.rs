@@ -710,6 +710,49 @@ async fn fetch_tmdb_fallback(
     })
 }
 
+/// Fetches all real episode titles for a TV season from TMDB (`GET /3/tv/{id}/season/{season}`).
+pub async fn fetch_tmdb_season_titles(
+    client: &reqwest::Client,
+    tmdb_id: u64,
+    season: u32,
+    api_key: &str,
+) -> std::collections::HashMap<u32, String> {
+    let mut map = std::collections::HashMap::new();
+    let is_bearer = api_key.trim().starts_with("eyJ");
+    let url = if is_bearer {
+        format!("https://api.themoviedb.org/3/tv/{tmdb_id}/season/{season}")
+    } else {
+        format!(
+            "https://api.themoviedb.org/3/tv/{tmdb_id}/season/{season}?api_key={}",
+            api_key.trim()
+        )
+    };
+    let req = if is_bearer {
+        client.get(&url).bearer_auth(api_key.trim())
+    } else {
+        client.get(&url)
+    };
+    let Ok(resp) = req.send().await else {
+        return map;
+    };
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return map;
+    };
+    if let Some(arr) = json.get("episodes").and_then(|v| v.as_array()) {
+        for ep in arr {
+            if let (Some(num), Some(name)) = (
+                ep.get("episode_number").and_then(|v| v.as_u64()),
+                ep.get("name").and_then(|v| v.as_str()),
+            ) {
+                if !name.trim().is_empty() {
+                    map.insert(num as u32, name.trim().to_string());
+                }
+            }
+        }
+    }
+    map
+}
+
 /// Directly fetches an exact TMDB movie or TV series by its numeric TMDB ID.
 pub async fn fetch_tmdb_by_id(
     client: &reqwest::Client,
