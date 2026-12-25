@@ -1028,9 +1028,21 @@ async fn enrich_history(State(state): State<AppState>) -> impl IntoResponse {
                 item.genre = format!("{base} · {}", genres.join(" · "));
                 updated = true;
             }
-            let provider = match metadata::fetch_tmdb_watch_provider(&state.http, kind, tid, "US", api_key).await {
-                Some(p) => Some(p),
-                None => metadata::fetch_tmdb_watch_provider(&state.http, kind, tid, "IN", api_key).await,
+            // Priority: US flatrate -> IN flatrate -> US rent/buy -> IN rent/buy (avoids Play Store overriding real OTT apps)
+            let provider = if let Some(p) =
+                metadata::fetch_tmdb_watch_provider(&state.http, kind, tid, "US", api_key, true).await
+            {
+                Some(p)
+            } else if let Some(p) =
+                metadata::fetch_tmdb_watch_provider(&state.http, kind, tid, "IN", api_key, true).await
+            {
+                Some(p)
+            } else if let Some(p) =
+                metadata::fetch_tmdb_watch_provider(&state.http, kind, tid, "US", api_key, false).await
+            {
+                Some(p)
+            } else {
+                metadata::fetch_tmdb_watch_provider(&state.http, kind, tid, "IN", api_key, false).await
             };
             if let Some((pname, plogo)) = provider {
                 item.provider_name = Some(pname);

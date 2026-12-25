@@ -846,13 +846,15 @@ pub async fn fetch_tmdb_by_id(
     })
 }
 
-/// Fetches the primary streaming/watch provider (name + w92 logo URL) for a region (e.g. "IN") from TMDB.
+/// Fetches the primary streaming/watch provider (name + w92 logo URL) for a region (e.g. "US" or "IN") from TMDB.
+/// Set `flatrate_only = true` to avoid rent/buy store icons like Google Play Movies.
 pub async fn fetch_tmdb_watch_provider(
     client: &reqwest::Client,
     kind: &str,
     tmdb_id: u64,
     region: &str,
     api_key: &str,
+    flatrate_only: bool,
 ) -> Option<(String, String)> {
     let is_bearer = api_key.trim().starts_with("eyJ");
     let url = if is_bearer {
@@ -870,8 +872,13 @@ pub async fn fetch_tmdb_watch_provider(
     };
     let json: serde_json::Value = req.send().await.ok()?.json().await.ok()?;
     let reg = json.get("results")?.get(region)?;
-    for bucket in ["flatrate", "rent", "buy"] {
-        if let Some(arr) = reg.get(bucket).and_then(|v| v.as_array()) {
+    let buckets: &[&str] = if flatrate_only {
+        &["flatrate"]
+    } else {
+        &["flatrate", "rent", "buy"]
+    };
+    for bucket in buckets {
+        if let Some(arr) = reg.get(*bucket).and_then(|v| v.as_array()) {
             // Prefer standalone primary network logos (e.g. "Max", "Apple TV+", "Netflix") over combined "... Channel" badges
             let pick = arr
                 .iter()
