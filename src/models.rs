@@ -11,6 +11,12 @@ pub struct EpisodeItem {
     pub number: u32,
     pub title: String,
     pub duration: String,
+    #[serde(default)]
+    pub overview: Option<String>,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub air_date: Option<String>,
     pub chat_id: i64,
     pub message_id: i64,
     pub stream_url: String,
