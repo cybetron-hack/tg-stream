@@ -3,9 +3,17 @@ import re
 from aiohttp import web
 from pyrogram import Client
 
-API_ID = int(os.environ.get("TELEGRAM_API_ID", "0"))
-API_HASH = os.environ.get("TELEGRAM_API_HASH", "")
-SESSION_STRING = os.environ.get("USER_SESSION_STRING", "").strip()
+def first_env(*keys: str) -> str:
+    for k in keys:
+        v = os.environ.get(k, "").strip()
+        if v:
+            return v
+    return ""
+
+
+API_ID = int(first_env("JELLYFIN_API_ID", "TELEGRAM_API_ID", "TG_API_ID", "API_ID") or "0")
+API_HASH = first_env("JELLYFIN_API_HASH", "TELEGRAM_API_HASH", "TG_API_HASH", "API_HASH")
+SESSION_STRING = first_env("USER_SESSION_STRING", "JELLYFIN_USER_SESSION_STRING")
 CHANNEL_USERNAME = os.environ.get("TELEGRAM_CHANNEL_USERNAME", "jellyfinx").lstrip("@")
 CHUNK_SIZE = 1024 * 1024  # 1 MiB
 
