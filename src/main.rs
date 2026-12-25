@@ -591,11 +591,18 @@ async fn start_reindex(
                 .await;
 
                 let canonical_id = if parsed.is_series {
-                    let slug = resolved
-                        .imdb_id
-                        .clone()
-                        .unwrap_or_else(|| resolved.title.to_ascii_lowercase().replace(' ', "_"));
-                    format!("series_{slug}")
+                    // Group all seasons & episodes of a show under one card by normalized parsed title
+                    let clean_slug = parsed
+                        .title
+                        .to_ascii_lowercase()
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                        .collect::<String>()
+                        .split('_')
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("_");
+                    format!("series_{clean_slug}")
                 } else {
                     resolved
                         .imdb_id
