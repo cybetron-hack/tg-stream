@@ -119,6 +119,41 @@ async fn fetch_watch_providers(
     (has_flatrate, providers)
 }
 
+async fn fetch_tv_network(
+    client: &reqwest::Client,
+    tmdb_id: u64,
+    api_key: &str,
+) -> Vec<WatchProvider> {
+    let url = format!("https://api.themoviedb.org/3/tv/{tmdb_id}");
+    let Ok(resp) = tmdb_get(client, &url, api_key).send().await else {
+        return Vec::new();
+    };
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = json.get("networks").and_then(|v| v.as_array()) {
+        for entry in arr {
+            let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(logo) = entry.get("logo_path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !name.is_empty() && !logo.is_empty() {
+                out.push(WatchProvider {
+                    name: name.to_string(),
+                    logo_url: format!("https://image.tmdb.org/t/p/w92{logo}"),
+                });
+            }
+            if out.len() >= 2 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 impl UpcomingCache {
     pub async fn get_or_fetch(
         &self,
@@ -243,10 +278,14 @@ impl UpcomingCache {
         // Strict OTT exclusion: drop anything already streaming on flatrate OTT in `region`
         let mut final_items = Vec::new();
         for mut item in candidates {
-            let (already_streaming, providers) =
+            let (already_streaming, mut providers) =
                 fetch_watch_providers(client, &item.kind, item.tmdb_id, region, api_key).await;
             if already_streaming {
                 continue;
+            }
+            // For unreleased TV series, TMDB stores the streaming network (JioHotstar, Netflix, Apple TV+, Max, etc.) in `networks[]`
+            if providers.is_empty() && item.kind == "tv" {
+                providers = fetch_tv_network(client, item.tmdb_id, api_key).await;
             }
             item.providers = providers;
             final_items.push(item);
