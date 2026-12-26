@@ -1,17 +1,35 @@
 use crate::db::{ReviewEntry, WatchProgress};
 use crate::models::CatalogItem;
+use argon2::{
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    Argon2,
+};
+use rand_core::OsRng;
 use sqlx::{postgres::PgPoolOptions, PgPool, Row};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-/// Deterministic salted password hash (hex) without extra Cargo crate downloads.
-pub fn hash_password(email: &str, password: &str) -> String {
+/// Argon2id password hash with a per-user random CSPRNG salt.
+pub fn hash_password(password: &str) -> String {
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .expect("argon2 hash failed")
+        .to_string()
+}
+
+/// Legacy deterministic hash kept only for one-time transparent upgrade on login.
+fn legacy_hash_password(email: &str, password: &str) -> String {
     let salt = "appletv_clone_v1_salt";
     let mut h1 = DefaultHasher::new();
     format!("{salt}:{}:{}", email.trim().to_ascii_lowercase(), password).hash(&mut h1);
     let mut h2 = DefaultHasher::new();
     format!("{password}:{salt}:{}", email.trim().to_ascii_lowercase()).hash(&mut h2);
     format!("{:016x}{:016x}", h1.finish(), h2.finish())
+}
+
+fn generate_session_token() -> String {
+    format!("atv_{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
 
 /// Supabase / Postgres persistent catalog backing apex-tg-rust on Render.
@@ -64,31 +82,40 @@ impl PgCatalog {
             .execute(&self.pool)
             .await;
 
-        let seed_hash = crate::pg::hash_password("jishnupg2005@gmail.com", "Jishnu2005");
-        let default_avatar = "https://tg-stream-ml2y.onrender.com/tg-stream/auth/avatar/jishnu.png";
-        sqlx::query(
-            "INSERT INTO users (email, password_hash, display_name, profile_image_url, created_at, updated_at)
-             VALUES ($1, $2, 'Jishnu P G', $3, EXTRACT(EPOCH FROM NOW())::BIGINT, EXTRACT(EPOCH FROM NOW())::BIGINT)
-             ON CONFLICT(email) DO UPDATE SET
-               display_name = 'Jishnu P G',
-               profile_image_url = COALESCE(users.profile_image_url, EXCLUDED.profile_image_url)",
-        )
-        .bind("jishnupg2005@gmail.com")
-        .bind(seed_hash)
-        .bind(default_avatar)
-        .execute(&self.pool)
-        .await?;
+        if let (Ok(admin_email), Ok(admin_pass)) = (
+            std::env::var("ADMIN_EMAIL"),
+            std::env::var("ADMIN_PASSWORD"),
+        ) {
+            let norm_email = admin_email.trim().to_ascii_lowercase();
+            if !norm_email.is_empty() && !admin_pass.is_empty() {
+                let seed_hash = crate::pg::hash_password(&admin_pass);
+                let default_avatar =
+                    "https://tg-stream-ml2y.onrender.com/tg-stream/auth/avatar/jishnu.png";
+                sqlx::query(
+                    "INSERT INTO users (email, password_hash, display_name, profile_image_url, created_at, updated_at)
+                     VALUES ($1, $2, 'Jishnu P G', $3, EXTRACT(EPOCH FROM NOW())::BIGINT, EXTRACT(EPOCH FROM NOW())::BIGINT)
+                     ON CONFLICT(email) DO UPDATE SET
+                       display_name = 'Jishnu P G',
+                       profile_image_url = COALESCE(users.profile_image_url, EXCLUDED.profile_image_url)",
+                )
+                .bind(&norm_email)
+                .bind(seed_hash)
+                .bind(default_avatar)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
         Ok(())
     }
 
-    /// Verifies email + password against Supabase `users`, issuing a fresh persistent token on success.
+    /// Verifies email + password against Supabase `users` using Argon2id (with transparent
+    /// upgrade for legacy hashes), issuing a fresh CSPRNG session token on success.
     pub async fn verify_login(
         &self,
         email: &str,
         password: &str,
     ) -> Option<(String, Option<String>, String)> {
         let norm_email = email.trim().to_ascii_lowercase();
-        let expected_hash = crate::pg::hash_password(&norm_email, password);
         let row = sqlx::query(
             "SELECT password_hash, display_name, profile_image_url FROM users WHERE LOWER(email) = $1",
         )
@@ -97,21 +124,39 @@ impl PgCatalog {
         .await
         .ok()??;
         let stored_hash: String = row.try_get("password_hash").ok()?;
-        if stored_hash != expected_hash {
+        let mut needs_rehash = false;
+        let valid = if stored_hash.starts_with("$argon2") {
+            PasswordHash::new(&stored_hash)
+                .ok()
+                .map(|parsed| Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok())
+                .unwrap_or(false)
+        } else {
+            let legacy = legacy_hash_password(&norm_email, password);
+            if stored_hash == legacy {
+                needs_rehash = true;
+                true
+            } else {
+                false
+            }
+        };
+        if !valid {
             return None;
+        }
+        if needs_rehash {
+            let new_hash = hash_password(password);
+            let _ = sqlx::query(
+                "UPDATE users SET password_hash = $1, updated_at = EXTRACT(EPOCH FROM NOW())::BIGINT WHERE LOWER(email) = $2",
+            )
+            .bind(&new_hash)
+            .bind(&norm_email)
+            .execute(&self.pool)
+            .await;
         }
         let display_name: String = row
             .try_get("display_name")
             .unwrap_or_else(|_| "Jishnu P G".to_string());
         let profile_image_url: Option<String> = row.try_get("profile_image_url").ok().flatten();
-        let token = format!(
-            "atv_{:x}_{:x}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos(),
-            hash_password(&norm_email, &stored_hash).len()
-        );
+        let token = generate_session_token();
         let _ = sqlx::query(
             "UPDATE users SET auth_token = $1, updated_at = EXTRACT(EPOCH FROM NOW())::BIGINT WHERE LOWER(email) = $2",
         )

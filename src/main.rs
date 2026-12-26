@@ -41,14 +41,22 @@ struct AppState {
 }
 
 fn check_ops_auth(headers: &HeaderMap, expected: &Option<String>) -> bool {
-    let Some(key) = expected else {
-        return true;
+    let Some(key) = expected.as_deref().filter(|k| !k.is_empty()) else {
+        return false;
     };
     let auth = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    auth == format!("Bearer {key}")
+    let target = format!("Bearer {key}");
+    if auth.len() != target.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (a, b) in auth.bytes().zip(target.bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 #[tokio::main]
@@ -90,7 +98,11 @@ async fn main() {
     // Auto-refresh Upcoming releases & OTT network data every 6 hours in the background
     if let Some(tmdb_key) = cfg.tmdb_api_key.clone() {
         let bg_cache = upcoming_cache.clone();
-        let bg_http = reqwest::Client::new();
+    let bg_http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
         tokio::spawn(async move {
             loop {
                 let items = bg_cache.get_or_fetch(&bg_http, &tmdb_key, "IN").await;
@@ -102,11 +114,15 @@ async fn main() {
 
     let state = AppState {
         config: cfg,
-        http: reqwest::Client::new(),
+        http: reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new()),
         db,
         pg: pg_client,
         pool: bot_pool,
-        cache: cache::ChunkCache::new(64 * 1024 * 1024), // 64 MB budget for Render 512 MB tier
+        cache: cache::ChunkCache::new(32 * 1024 * 1024), // 32 MB budget for Render 512 MB tier
         mtproto,
         upcoming_cache,
     };
@@ -531,8 +547,15 @@ struct ReindexQuery {
 /// language-first IMDb/TMDB resolution and automatic movie/episode deduplication.
 async fn start_reindex(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<ReindexQuery>,
 ) -> impl IntoResponse {
+    if !check_ops_auth(&headers, &state.config.ops_key) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "unauthorized" })),
+        );
+    }
     if REINDEX_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return (
             StatusCode::CONFLICT,
@@ -790,8 +813,15 @@ async fn start_reindex(
 /// Read-only helper returning raw doc.name() + caption from @jellyfinx to analyze filename patterns.
 async fn list_filenames(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<ReindexQuery>,
 ) -> impl IntoResponse {
+    if !check_ops_auth(&headers, &state.config.ops_key) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "unauthorized" })),
+        );
+    }
     let start_id = q.start_id.unwrap_or(1).max(1);
     let end_id = q.end_id.unwrap_or(500).max(start_id).min(start_id + 1999);
     let clients = state.mtproto.get_clients().await;
@@ -858,8 +888,15 @@ struct OverrideRequest {
 /// with exact TMDB details while preserving Telegram stream URLs and episodes.
 async fn override_item(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<OverrideRequest>,
 ) -> impl IntoResponse {
+    if !check_ops_auth(&headers, &state.config.ops_key) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "unauthorized" })),
+        );
+    }
     let Some(tmdb_key) = state.config.tmdb_api_key.as_deref() else {
         return (
             StatusCode::BAD_REQUEST,
@@ -954,12 +991,21 @@ async fn override_item(
     (StatusCode::OK, Json(json!({ "ok": true, "locked": true, "item": item })))
 }
 
-async fn list_overrides(State(state): State<AppState>) -> impl IntoResponse {
+async fn list_overrides(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !check_ops_auth(&headers, &state.config.ops_key) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "unauthorized" })),
+        );
+    }
     let items = match &state.pg {
         Some(pg) => pg.list_overrides().await,
         None => Vec::new(),
     };
-    Json(json!({ "ok": true, "count": items.len(), "overrides": items }))
+    (StatusCode::OK, Json(json!({ "ok": true, "count": items.len(), "overrides": items })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1052,8 +1098,13 @@ async fn serve_jishnu_avatar() -> impl IntoResponse {
 
 async fn delete_item(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if !check_ops_auth(&headers, &state.config.ops_key) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    }
+    let _ = state.db.delete_item(&id);
     if let Some(pg) = &state.pg {
         let _ = pg.delete_item(&id).await;
     }
@@ -1072,7 +1123,13 @@ async fn reconcile(
 }
 
 /// Re-enriches all existing catalog items in Supabase/SQLite using TMDB_API_KEY.
-async fn enrich_history(State(state): State<AppState>) -> impl IntoResponse {
+async fn enrich_history(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !check_ops_auth(&headers, &state.config.ops_key) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
+    }
     let tmdb_key = state.config.tmdb_api_key.as_deref();
     if tmdb_key.is_none() {
         return (

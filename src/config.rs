@@ -73,7 +73,7 @@ impl AppConfig {
             allowed_chat_ids,
             multi_bot_tokens,
             tmdb_api_key: first_env(&["TMDB_API_KEY"]),
-            ops_key: first_env(&["APEX_OPS_KEY", "APEX_SECRET_KEY", "TG_REVIEW_ADMIN_KEY", "HF_TOKEN"]),
+            ops_key: first_env(&["APEX_OPS_KEY", "APEX_SECRET_KEY", "TG_REVIEW_ADMIN_KEY"]),
             webhook_secret: first_env(&["APEX_WEBHOOK_SECRET"]),
         }
     }

@@ -53,7 +53,10 @@ async def stream_handler(request: web.Request) -> web.StreamResponse:
     if app_client is None:
         return web.Response(status=503, text=startup_error or "USER_SESSION_STRING not configured")
 
-    message_id = int(request.match_info["message_id"])
+    try:
+        message_id = int(request.match_info["message_id"])
+    except ValueError:
+        return web.Response(status=400, text="Invalid message_id")
     msg = await app_client.get_messages(CHANNEL_USERNAME, message_id)
     if not msg or not (msg.document or msg.video):
         return web.Response(status=404, text="Message or media not found")
@@ -68,12 +71,24 @@ async def stream_handler(request: web.Request) -> web.StreamResponse:
     end = total_size - 1
     status = 200
     if range_hdr and total_size > 0:
-        m = re.match(r"bytes=(\d*)-(\d*)", range_hdr)
+        m = re.match(r"bytes=(\d*)-(\d*)", range_hdr.strip())
         if m:
-            if m.group(1):
-                start = int(m.group(1))
-            if m.group(2):
-                end = min(int(m.group(2)), total_size - 1)
+            g1, g2 = m.group(1), m.group(2)
+            if not g1 and g2:
+                suffix = int(g2)
+                start = max(0, total_size - suffix)
+                end = total_size - 1
+            else:
+                if g1:
+                    start = int(g1)
+                if g2:
+                    end = min(int(g2), total_size - 1)
+            if start >= total_size or start > end:
+                return web.Response(
+                    status=416,
+                    headers={"Content-Range": f"bytes */{total_size}"},
+                    text="Range Not Satisfiable",
+                )
             status = 206
 
     length = max(0, end - start + 1)

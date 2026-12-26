@@ -139,6 +139,12 @@ impl CatalogDb {
         Ok(rows.flatten().collect())
     }
 
+    pub fn delete_item(&self, id: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM media_items WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     pub fn search_items(&self, query: &str) -> rusqlite::Result<Vec<CatalogItem>> {
         let pattern = format!("%{}%", query.trim().to_ascii_lowercase());
         let conn = self.conn.lock().expect("db lock poisoned");
