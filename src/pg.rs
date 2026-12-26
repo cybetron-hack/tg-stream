@@ -4,7 +4,7 @@ use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
 };
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use sqlx::{postgres::PgPoolOptions, PgPool, Row};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -29,7 +29,15 @@ fn legacy_hash_password(email: &str, password: &str) -> String {
 }
 
 fn generate_session_token() -> String {
-    format!("atv_{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(4 + 64);
+    out.push_str("atv_");
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 /// Supabase / Postgres persistent catalog backing apex-tg-rust on Render.
