@@ -85,6 +85,21 @@ async fn main() {
     };
 
     let mtproto = stream::MtprotoStreamer::new(Arc::clone(&cfg));
+    let upcoming_cache = upcoming::UpcomingCache::default();
+
+    // Auto-refresh Upcoming releases & OTT network data every 6 hours in the background
+    if let Some(tmdb_key) = cfg.tmdb_api_key.clone() {
+        let bg_cache = upcoming_cache.clone();
+        let bg_http = reqwest::Client::new();
+        tokio::spawn(async move {
+            loop {
+                let items = bg_cache.get_or_fetch(&bg_http, &tmdb_key, "IN").await;
+                info!("Auto-refreshed Upcoming cache: {} items", items.len());
+                tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
+            }
+        });
+    }
+
     let state = AppState {
         config: cfg,
         http: reqwest::Client::new(),
@@ -93,7 +108,7 @@ async fn main() {
         pool: bot_pool,
         cache: cache::ChunkCache::new(64 * 1024 * 1024), // 64 MB budget for Render 512 MB tier
         mtproto,
-        upcoming_cache: upcoming::UpcomingCache::default(),
+        upcoming_cache,
     };
 
     let app = Router::new()
