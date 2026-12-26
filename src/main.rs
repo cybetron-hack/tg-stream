@@ -8,6 +8,7 @@ mod pool;
 mod ranges;
 mod stream;
 mod subtitles;
+mod upcoming;
 
 use axum::{
     extract::{Path, Query, State},
@@ -36,6 +37,7 @@ struct AppState {
     pool: pool::BotPool,
     cache: cache::ChunkCache,
     mtproto: stream::MtprotoStreamer,
+    upcoming_cache: upcoming::UpcomingCache,
 }
 
 fn check_ops_auth(headers: &HeaderMap, expected: &Option<String>) -> bool {
@@ -91,6 +93,7 @@ async fn main() {
         pool: bot_pool,
         cache: cache::ChunkCache::new(64 * 1024 * 1024), // 64 MB budget for Render 512 MB tier
         mtproto,
+        upcoming_cache: upcoming::UpcomingCache::default(),
     };
 
     let app = Router::new()
@@ -113,6 +116,7 @@ async fn main() {
         .route("/tg-stream/overrides", get(list_overrides))
         .route("/tg-stream/auth/login", post(auth_login))
         .route("/tg-stream/auth/avatar/jishnu.png", get(serve_jishnu_avatar))
+        .route("/tg-stream/upcoming", get(get_upcoming))
         .route("/tg-stream/item/:id", axum::routing::delete(delete_item))
         .route("/tg-stream/trailer/:kind/:tmdb_id", get(get_trailer))
         .route(
@@ -983,6 +987,40 @@ async fn auth_login(
             Json(json!({ "ok": false, "error": "Invalid email or password" })),
         ),
     }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpcomingQuery {
+    region: Option<String>,
+    kind: Option<String>,
+    lang: Option<String>,
+}
+
+async fn get_upcoming(
+    State(state): State<AppState>,
+    Query(q): Query<UpcomingQuery>,
+) -> impl IntoResponse {
+    let Some(api_key) = state.config.tmdb_api_key.as_deref() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "TMDB_API_KEY not configured", "items": [] })),
+        );
+    };
+    let region = q.region.unwrap_or_else(|| "IN".to_string()).to_uppercase();
+    let kind_filter = q.kind.unwrap_or_else(|| "all".to_string()).to_lowercase();
+    let lang_filter = q.lang.unwrap_or_else(|| "all".to_string()).to_lowercase();
+
+    let all = state.upcoming_cache.get_or_fetch(&state.http, api_key, &region).await;
+    let items: Vec<_> = all
+        .into_iter()
+        .filter(|it| kind_filter == "all" || it.kind == kind_filter)
+        .filter(|it| lang_filter == "all" || it.language.eq_ignore_ascii_case(&lang_filter))
+        .collect();
+
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "region": region, "count": items.len(), "items": items })),
+    )
 }
 
 async fn serve_jishnu_avatar() -> impl IntoResponse {

@@ -60,6 +60,29 @@ pub struct CatalogItem {
     pub episodes: Vec<EpisodeItem>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchProvider {
+    pub name: String,
+    pub logo_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpcomingItem {
+    pub id: String,
+    pub tmdb_id: u64,
+    pub kind: String,
+    pub title: String,
+    pub overview: String,
+    pub release_date: String,
+    pub region: String,
+    pub language: String,
+    pub genres: Vec<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub popularity: f64,
+    pub providers: Vec<WatchProvider>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct CatalogResponse {
     pub count: usize,
