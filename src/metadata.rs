@@ -128,6 +128,7 @@ pub fn parse_media_meta(raw_name: &str) -> ParsedMediaMeta {
         if parse_season_episode(&lower).is_some()
             || lower == "season"
             || matches!(lower.as_str(), "ep" | "episode")
+            || (lower.starts_with('s') && lower.len() in 2..=3 && lower[1..].chars().all(|c| c.is_ascii_digit()))
         {
             break;
         }
