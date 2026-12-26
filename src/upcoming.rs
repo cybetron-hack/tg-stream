@@ -133,31 +133,40 @@ impl UpcomingCache {
         }
 
         let today = today_iso();
-        let movie_url = format!(
-            "https://api.themoviedb.org/3/discover/movie?primary_release_date.gte={today}&sort_by=popularity.desc&with_original_language=en|ml|hi|ta|te&page=1"
-        );
-        let tv_url = format!(
-            "https://api.themoviedb.org/3/discover/tv?first_air_date.gte={today}&sort_by=popularity.desc&with_original_language=en|ml|hi|ta|te&page=1"
-        );
+        let queries = vec![
+            ("movie", 10usize, format!("https://api.themoviedb.org/3/discover/movie?primary_release_date.gte={today}&sort_by=popularity.desc&with_original_language=en&page=1")),
+            ("tv",    6usize,  format!("https://api.themoviedb.org/3/discover/tv?first_air_date.gte={today}&sort_by=popularity.desc&with_original_language=en&page=1")),
+            ("movie", 8usize,  format!("https://api.themoviedb.org/3/discover/movie?primary_release_date.gte={today}&sort_by=popularity.desc&with_original_language=ml&page=1")),
+            ("tv",    4usize,  format!("https://api.themoviedb.org/3/discover/tv?first_air_date.gte={today}&sort_by=popularity.desc&with_original_language=ml&page=1")),
+            ("movie", 6usize,  format!("https://api.themoviedb.org/3/discover/movie?primary_release_date.gte={today}&sort_by=popularity.desc&with_original_language=hi&page=1")),
+            ("movie", 6usize,  format!("https://api.themoviedb.org/3/discover/movie?primary_release_date.gte={today}&sort_by=popularity.desc&with_original_language=ta&page=1")),
+            ("movie", 6usize,  format!("https://api.themoviedb.org/3/discover/movie?primary_release_date.gte={today}&sort_by=popularity.desc&with_original_language=te&page=1")),
+        ];
 
-        let (m_res, t_res) = tokio::join!(
-            tmdb_get(client, &movie_url, api_key).send(),
-            tmdb_get(client, &tv_url, api_key).send()
-        );
-
+        let mut seen_ids = HashMap::<String, ()>::new();
         let mut candidates = Vec::<UpcomingItem>::new();
-        for (kind, res) in [("movie", m_res), ("tv", t_res)] {
-            let Ok(resp) = res else { continue };
+        for (kind, limit, url) in queries {
+            let Ok(resp) = tmdb_get(client, &url, api_key).send().await else {
+                continue;
+            };
             let Ok(json) = resp.json::<serde_json::Value>().await else {
                 continue;
             };
             let Some(results) = json.get("results").and_then(|v| v.as_array()) else {
                 continue;
             };
-            for item in results.iter().take(20) {
+            let mut added = 0usize;
+            for item in results {
+                if added >= limit {
+                    break;
+                }
                 let Some(tmdb_id) = item.get("id").and_then(|v| v.as_u64()) else {
                     continue;
                 };
+                let uid = format!("upcoming_{kind}_{tmdb_id}");
+                if seen_ids.insert(uid.clone(), ()).is_some() {
+                    continue;
+                }
                 let title = item
                     .get("title")
                     .or_else(|| item.get("name"))
@@ -213,7 +222,7 @@ impl UpcomingCache {
                     .unwrap_or_default();
 
                 candidates.push(UpcomingItem {
-                    id: format!("upcoming_{kind}_{tmdb_id}"),
+                    id: uid,
                     tmdb_id,
                     kind: kind.to_string(),
                     title,
@@ -227,6 +236,7 @@ impl UpcomingCache {
                     popularity,
                     providers: Vec::new(),
                 });
+                added += 1;
             }
         }
 
@@ -247,7 +257,7 @@ impl UpcomingCache {
                 .partial_cmp(&a.popularity)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        final_items.truncate(30);
+        final_items.truncate(45);
 
         if !final_items.is_empty() {
             *self.inner.write().await = Some((Instant::now(), final_items.clone()));
