@@ -108,22 +108,25 @@ async def stream_handler(request: web.Request) -> web.StreamResponse:
     skip_leading = start % CHUNK_SIZE
     remaining = length
 
-    async for chunk in app_client.stream_media(msg, offset=offset_chunks):
-        if remaining <= 0:
-            break
-        data = chunk
-        if skip_leading > 0:
-            if skip_leading >= len(data):
-                skip_leading -= len(data)
-                continue
-            data = data[skip_leading:]
-            skip_leading = 0
-        if len(data) > remaining:
-            data = data[:remaining]
-        await resp.write(data)
-        remaining -= len(data)
+    try:
+        async for chunk in app_client.stream_media(msg, offset=offset_chunks):
+            if remaining <= 0:
+                break
+            data = chunk
+            if skip_leading > 0:
+                if skip_leading >= len(data):
+                    skip_leading -= len(data)
+                    continue
+                data = data[skip_leading:]
+                skip_leading = 0
+            if len(data) > remaining:
+                data = data[:remaining]
+            await resp.write(data)
+            remaining -= len(data)
 
-    await resp.write_eof()
+        await resp.write_eof()
+    except (ConnectionResetError, BrokenPipeError, OSError):
+        pass
     return resp
 
 
