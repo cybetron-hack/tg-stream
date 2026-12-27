@@ -218,10 +218,25 @@ impl MtprotoStreamer {
             return Some(hit);
         }
 
+        let mut bot_ids: Vec<String> = clients.keys().cloned().collect();
+        bot_ids.sort();
+        let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
+
         for attempt in 0..6 {
             let client_id = pool
                 .acquire()
-                .or_else(|| clients.keys().next().cloned())?;
+                .filter(|id| !tried.contains(id))
+                .or_else(|| {
+                    bot_ids
+                        .iter()
+                        .find(|id| !tried.contains(*id))
+                        .cloned()
+                })
+                .or_else(|| {
+                    let idx = attempt % bot_ids.len().max(1);
+                    bot_ids.get(idx).cloned()
+                })?;
+            tried.insert(client_id.clone());
             let Some(client) = clients.get(&client_id).cloned() else {
                 pool.release(&client_id);
                 continue;
@@ -260,14 +275,16 @@ impl MtprotoStreamer {
                 }
                 Ok(Ok(None)) => return None, // EOF
                 Ok(Err(err)) => {
+                    pool.mark_flood_wait(&client_id, 15);
                     warn!(
-                        "Chunk {chunk_idx} attempt {} failed on [{client_id}]: {err}",
+                        "Chunk {chunk_idx} attempt {} failed on [{client_id}]: {err} (cooling down 15s, failing over)",
                         attempt + 1
                     );
                 }
                 Err(_) => {
+                    pool.mark_flood_wait(&client_id, 15);
                     warn!(
-                        "Chunk {chunk_idx} attempt {} timed out (10s) on [{client_id}]",
+                        "Chunk {chunk_idx} attempt {} timed out (10s) on [{client_id}] (cooling down 15s, failing over)",
                         attempt + 1
                     );
                 }
