@@ -1084,6 +1084,98 @@ async fn fetch_tmdb_details_and_cast(
     (runtime, cast)
 }
 
+/// Formats bytes as a crisp human-readable label (e.g. "1.8 GB", "950 MB").
+pub fn format_file_size(bytes: u64) -> String {
+    if bytes == 0 {
+        return String::new();
+    }
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else {
+        format!("{:.0} MB", (b / MB).max(1.0))
+    }
+}
+
+/// Higher rank sorts first (4K -> 1080p -> 720p -> 480p -> SD).
+pub fn quality_rank(quality: &str) -> u8 {
+    match quality.to_ascii_lowercase().as_str() {
+        "4k" | "2160p" | "uhd" => 5,
+        "1080p" | "fhd" => 4,
+        "720p" | "hd" => 3,
+        "480p" => 2,
+        "360p" => 1,
+        _ => 0,
+    }
+}
+
+/// Parses resolution, codec/HDR tags, and size from a Telegram filename/caption.
+pub fn parse_stream_variant(
+    raw_name: &str,
+    file_size: u64,
+    chat_id: i64,
+    message_id: i64,
+    stream_url: String,
+) -> crate::models::StreamVariant {
+    let lower = raw_name.to_ascii_lowercase();
+    let quality = if lower.contains("2160p") || lower.contains("4k") || lower.contains("uhd") {
+        "4K"
+    } else if lower.contains("1080p") || lower.contains("fhd") {
+        "1080p"
+    } else if lower.contains("720p") {
+        "720p"
+    } else if lower.contains("480p") {
+        "480p"
+    } else if lower.contains("360p") {
+        "360p"
+    } else {
+        "HD"
+    }
+    .to_string();
+
+    let mut tags: Vec<&str> = Vec::new();
+    if lower.contains("dovi") || lower.contains("dolby.vision") || lower.contains("dolby vision") || lower.contains(".dv.") || lower.contains(" dv ") {
+        tags.push("DV");
+    }
+    if lower.contains("hdr10+") || lower.contains("hdr10") || lower.contains("hdr") {
+        tags.push("HDR");
+    }
+    if lower.contains("hevc") || lower.contains("x265") || lower.contains("h265") || lower.contains("h.265") {
+        tags.push("HEVC");
+    } else if lower.contains("x264") || lower.contains("h264") || lower.contains("h.264") || lower.contains("avc") {
+        tags.push("x264");
+    }
+    if lower.contains("atmos") {
+        tags.push("Atmos");
+    }
+
+    crate::models::StreamVariant {
+        quality,
+        codec: tags.join(" · "),
+        file_size,
+        file_size_label: format_file_size(file_size),
+        chat_id,
+        message_id,
+        stream_url,
+    }
+}
+
+/// Inserts or updates a variant deduplicated by message_id, sorted highest quality then largest size.
+pub fn merge_variant(variants: &mut Vec<crate::models::StreamVariant>, incoming: crate::models::StreamVariant) {
+    if let Some(existing) = variants.iter_mut().find(|v| v.message_id == incoming.message_id) {
+        *existing = incoming;
+    } else {
+        variants.push(incoming);
+    }
+    variants.sort_by(|a, b| {
+        quality_rank(&b.quality)
+            .cmp(&quality_rank(&a.quality))
+            .then_with(|| b.file_size.cmp(&a.file_size))
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

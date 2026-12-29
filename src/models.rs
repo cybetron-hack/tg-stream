@@ -4,6 +4,20 @@ fn default_season() -> u32 {
     1
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StreamVariant {
+    pub quality: String,         // e.g. "4K", "1080p", "720p", "480p", "SD"
+    #[serde(default)]
+    pub codec: String,           // e.g. "DV · HDR · HEVC", "x265", "x264"
+    #[serde(default)]
+    pub file_size: u64,          // bytes
+    #[serde(default)]
+    pub file_size_label: String, // e.g. "1.8 GB", "950 MB"
+    pub chat_id: i64,
+    pub message_id: i64,
+    pub stream_url: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpisodeItem {
     #[serde(default = "default_season")]
@@ -20,6 +34,8 @@ pub struct EpisodeItem {
     pub chat_id: i64,
     pub message_id: i64,
     pub stream_url: String,
+    #[serde(default)]
+    pub variants: Vec<StreamVariant>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +74,8 @@ pub struct CatalogItem {
     pub stream_url: String,
     pub metadata_source: String,
     pub episodes: Vec<EpisodeItem>,
+    #[serde(default)]
+    pub variants: Vec<StreamVariant>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
