@@ -127,6 +127,27 @@ async fn main() {
         upcoming_cache,
     };
 
+    // Auto-run /tg-stream/enrich 30s after each startup/deploy and then every 24 hours
+    if state.config.tmdb_api_key.is_some() {
+        let enrich_http = state.http.clone();
+        let enrich_ops_key = state.config.ops_key.clone();
+        let enrich_url = format!("http://127.0.0.1:{port}/tg-stream/enrich");
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            loop {
+                let mut req = enrich_http.post(&enrich_url);
+                if let Some(ref key) = enrich_ops_key {
+                    req = req.bearer_auth(key);
+                }
+                match req.send().await {
+                    Ok(r) => info!("Auto-enrich completed: HTTP {}", r.status()),
+                    Err(e) => warn!("Auto-enrich request failed: {e}"),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
+            }
+        });
+    }
+
     let app = Router::new()
         .route("/ping", get(ping))
         .route("/keepalive", get(ping))
