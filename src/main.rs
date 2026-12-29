@@ -1575,8 +1575,14 @@ async fn engine_config(
     let Some(pg) = &state.pg else {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false, "error": "Database unavailable" })));
     };
-    if pg.verify_token(bearer).await.is_none() {
-        return (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": "unauthorized" })));
+    match pg.verify_token(bearer).await {
+        None => {
+            return (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": "unauthorized" })));
+        }
+        Some((_, role)) if !role.eq_ignore_ascii_case("admin") => {
+            return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "admin role required" })));
+        }
+        Some(_) => {}
     }
     let Some(api_id) = state.config.telegram_api_id.as_deref() else {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false, "error": "api_id not configured" })));
