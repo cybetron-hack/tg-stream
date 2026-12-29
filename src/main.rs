@@ -11,13 +11,20 @@ mod subtitles;
 mod upcoming;
 
 use axum::{
-    extract::{Path, Query, Request, State},
+    extract::{Extension, Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
+
+#[derive(Clone, Debug)]
+struct AuthedUser {
+    email: String,
+    #[allow(dead_code)]
+    role: String,
+}
 use serde::Deserialize;
 use config::AppConfig;
 use db::CatalogDb;
@@ -209,7 +216,7 @@ async fn main() {
 
 async fn require_auth(
     State(state): State<AppState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
     let bearer = req
@@ -232,9 +239,10 @@ async fn require_auth(
     let Some(pg) = &state.pg else {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     };
-    if pg.verify_token(token).await.is_none() {
+    let Some((email, role)) = pg.verify_token(token).await else {
         return Err(StatusCode::UNAUTHORIZED);
-    }
+    };
+    req.extensions_mut().insert(AuthedUser { email, role });
     Ok(next.run(req).await)
 }
 
@@ -305,9 +313,12 @@ async fn search_catalog(
     })
 }
 
-async fn get_progress(State(state): State<AppState>) -> impl IntoResponse {
+async fn get_progress(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthedUser>,
+) -> impl IntoResponse {
     let items = match &state.pg {
-        Some(pg) => pg.list_progress().await,
+        Some(pg) => pg.list_progress_for_user(&user.email).await,
         None => state.db.list_progress().unwrap_or_default(),
     };
     Json(json!({ "count": items.len(), "items": items }))
@@ -315,10 +326,11 @@ async fn get_progress(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn save_progress(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthedUser>,
     Json(payload): Json<db::WatchProgress>,
 ) -> impl IntoResponse {
     if let Some(pg) = &state.pg {
-        let _ = pg.save_progress(&payload).await;
+        let _ = pg.save_progress_for_user(&user.email, &payload).await;
     } else {
         let _ = state.db.save_progress(&payload);
     }

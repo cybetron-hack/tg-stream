@@ -81,8 +81,23 @@ impl PgCatalog {
         Ok(this)
     }
 
-    /// Creates the `users` table and seeds the default account (hashed password, never plaintext).
+    /// Creates the `users` and `user_watch_progress` tables and seeds the default account.
     pub async fn init_users_table(&self) -> Result<(), sqlx::Error> {
+        let _ = sqlx::query(
+            "CREATE TABLE IF NOT EXISTS user_watch_progress (
+               user_email TEXT NOT NULL,
+               item_id TEXT NOT NULL,
+               episode_number INT NOT NULL DEFAULT 0,
+               progress DOUBLE PRECISION NOT NULL DEFAULT 0,
+               position_ms BIGINT NOT NULL DEFAULT 0,
+               duration_ms BIGINT NOT NULL DEFAULT 0,
+               updated_at BIGINT NOT NULL,
+               PRIMARY KEY (user_email, item_id, episode_number)
+             )",
+        )
+        .execute(&self.pool)
+        .await;
+
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS users (
                email TEXT PRIMARY KEY,
@@ -588,6 +603,60 @@ impl PgCatalog {
                     raw_file_name: r.try_get("raw_file_name").ok()?,
                     reason: r.try_get("reason").ok()?,
                     status: r.try_get("status").ok()?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn save_progress_for_user(
+        &self,
+        user_email: &str,
+        p: &WatchProgress,
+    ) -> Result<(), sqlx::Error> {
+        let norm_email = user_email.trim().to_ascii_lowercase();
+        sqlx::query(
+            "INSERT INTO user_watch_progress (user_email, item_id, episode_number, progress, position_ms, duration_ms, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, EXTRACT(EPOCH FROM NOW())::BIGINT)
+             ON CONFLICT(user_email, item_id, episode_number) DO UPDATE SET
+               progress = EXCLUDED.progress,
+               position_ms = EXCLUDED.position_ms,
+               duration_ms = EXCLUDED.duration_ms,
+               updated_at = EXCLUDED.updated_at",
+        )
+        .bind(&norm_email)
+        .bind(&p.item_id)
+        .bind(p.episode_number as i32)
+        .bind(p.progress)
+        .bind(p.position_ms)
+        .bind(p.duration_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_progress_for_user(&self, user_email: &str) -> Vec<WatchProgress> {
+        let norm_email = user_email.trim().to_ascii_lowercase();
+        let Ok(rows) = sqlx::query(
+            "SELECT item_id, episode_number, progress, position_ms, duration_ms, updated_at
+             FROM user_watch_progress
+             WHERE user_email = $1
+             ORDER BY updated_at DESC",
+        )
+        .bind(&norm_email)
+        .fetch_all(&self.pool)
+        .await
+        else {
+            return Vec::new();
+        };
+        rows.into_iter()
+            .filter_map(|r| {
+                Some(WatchProgress {
+                    item_id: r.try_get("item_id").ok()?,
+                    episode_number: r.try_get::<i32, _>("episode_number").ok()?.max(0) as u32,
+                    progress: r.try_get("progress").ok()?,
+                    position_ms: r.try_get("position_ms").ok()?,
+                    duration_ms: r.try_get("duration_ms").ok()?,
+                    updated_at: r.try_get("updated_at").ok()?,
                 })
             })
             .collect()
