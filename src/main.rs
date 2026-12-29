@@ -177,6 +177,7 @@ async fn main() {
         .route("/tg-stream/override", post(override_item))
         .route("/tg-stream/overrides", get(list_overrides))
         .route("/tg-stream/auth/login", post(auth_login))
+        .route("/tg-stream/auth/register", post(auth_register))
         .route("/tg-stream/admin/users", get(admin_list_users).post(admin_create_user))
         .route("/tg-stream/admin/users/revoke", post(admin_revoke_user))
         .route("/tg-stream/admin/users/restore", post(admin_restore_user))
@@ -1446,6 +1447,51 @@ struct AdminResetPassReq {
 struct AdminExpiryReq {
     email: String,
     expires_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisterRequest {
+    email: String,
+    password: String,
+    name: String,
+    #[serde(default)]
+    profile_image_url: Option<String>,
+}
+
+async fn auth_register(
+    State(state): State<AppState>,
+    Json(req): Json<RegisterRequest>,
+) -> impl IntoResponse {
+    let email = req.email.trim().to_ascii_lowercase();
+    let name = req.name.trim();
+    if !email.contains('@') || email.len() < 5 {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Invalid email address" })));
+    }
+    if req.password.len() < 6 {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Password must be at least 6 characters" })));
+    }
+    if name.isEmpty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Name is required" })));
+    }
+    let Some(pg) = &state.pg else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false, "error": "Database unavailable" })));
+    };
+    if let Err(err) = pg.create_user(&email, &req.password, name, "user").await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": err.to_string() })));
+    }
+    match pg.verify_login(&email, &req.password).await {
+        Some((display_name, profile_image_url, token)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "email": email,
+                "display_name": display_name,
+                "profile_image_url": req.profile_image_url.or(profile_image_url),
+                "token": token,
+            })),
+        ),
+        None => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": "Could not issue session" }))),
+    }
 }
 
 async fn admin_list_users(
