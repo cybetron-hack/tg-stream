@@ -544,9 +544,15 @@ async fn telegram_webhook(
     };
 
     if let Some(pg) = &state.pg {
-        let _ = pg.upsert_item(&item).await;
+        if let Err(err) = pg.upsert_item(&item).await {
+            warn!("Webhook failed to persist item {}: {err}", item.id);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "failed to persist catalog item" })),
+            );
+        }
         if item.metadata_source == "parsed" {
-            let _ = pg
+            if let Err(err) = pg
                 .enqueue_review(&db::ReviewEntry {
                     id: item.id.clone(),
                     chat_id: msg.chat.id,
@@ -555,19 +561,30 @@ async fn telegram_webhook(
                     reason: "metadata_unmatched_imdb_and_tmdb".to_string(),
                     status: "review".to_string(),
                 })
-                .await;
+                .await
+            {
+                warn!("Webhook failed to enqueue review for {}: {err}", item.id);
+            }
         }
     } else {
-        let _ = state.db.upsert_item(&item);
+        if let Err(err) = state.db.upsert_item(&item) {
+            warn!("Webhook failed to persist SQLite item {}: {err}", item.id);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "failed to persist catalog item" })),
+            );
+        }
         if item.metadata_source == "parsed" {
-            let _ = state.db.enqueue_review(&db::ReviewEntry {
+            if let Err(err) = state.db.enqueue_review(&db::ReviewEntry {
                 id: item.id.clone(),
                 chat_id: msg.chat.id,
                 message_id: msg.message_id,
                 raw_file_name: raw_label.clone(),
                 reason: "metadata_unmatched_imdb_and_tmdb".to_string(),
                 status: "review".to_string(),
-            });
+            }) {
+                warn!("Webhook failed to enqueue SQLite review for {}: {err}", item.id);
+            }
         }
     }
 
