@@ -809,54 +809,75 @@ async fn start_reindex(
                     "{}/tg-stream/stream/{}/{}/video.mp4",
                     state.config.public_base_url, chat_id, msg_id
                 );
+                let incoming_variant = metadata::parse_stream_variant(
+                    doc.name(),
+                    doc.size() as u64,
+                    chat_id,
+                    msg_id,
+                    stream_url.clone(),
+                );
 
                 let episodes = if parsed.is_series {
                     let s = parsed.season.unwrap_or(1);
                     let e = parsed.episode.unwrap_or(1);
                     let list = series_eps.entry(canonical_id.clone()).or_default();
-                    if list.iter().any(|ep| ep.season == s && ep.number == e) {
+                    if let Some(existing_ep) = list.iter_mut().find(|ep| ep.season == s && ep.number == e) {
+                        metadata::merge_variant(&mut existing_ep.variants, incoming_variant.clone());
                         REINDEX_DEDUPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        continue;
-                    }
-                    let real_ep_title = if let (Some(tid), Some(api_key)) =
-                        (resolved.tmdb_id, state.config.tmdb_api_key.as_deref())
-                    {
-                        let cache_key = (tid, s);
-                        if !season_titles_cache.contains_key(&cache_key) {
-                            let titles =
-                                metadata::fetch_tmdb_season_titles(&state.http, tid, s, api_key)
-                                    .await;
-                            season_titles_cache.insert(cache_key, titles);
-                        }
-                        season_titles_cache
-                            .get(&cache_key)
-                            .and_then(|m| m.get(&e))
-                            .cloned()
-                            .unwrap_or_else(|| format!("Episode {e}"))
+                        list.clone()
                     } else {
-                        format!("Episode {e}")
-                    };
-                    list.push(EpisodeItem {
-                        season: s,
-                        number: e,
-                        title: real_ep_title,
-                        duration: doc
-                            .duration()
-                            .map(|d| format!("{} min", ((d / 60.0) as u64).max(1)))
-                            .unwrap_or_else(|| "HD".to_string()),
-                        chat_id,
-                        message_id: msg_id,
-                        stream_url: stream_url.clone(),
-                        overview: None,
-                        thumbnail_url: None,
-                        air_date: None,
-                        variants: Vec::new(),
-                    });
-                    list.sort_by_key(|ep| (ep.season, ep.number));
-                    list.clone()
+                        let real_ep_title = if let (Some(tid), Some(api_key)) =
+                            (resolved.tmdb_id, state.config.tmdb_api_key.as_deref())
+                        {
+                            let cache_key = (tid, s);
+                            if !season_titles_cache.contains_key(&cache_key) {
+                                let titles =
+                                    metadata::fetch_tmdb_season_titles(&state.http, tid, s, api_key)
+                                        .await;
+                                season_titles_cache.insert(cache_key, titles);
+                            }
+                            season_titles_cache
+                                .get(&cache_key)
+                                .and_then(|m| m.get(&e))
+                                .cloned()
+                                .unwrap_or_else(|| format!("Episode {e}"))
+                        } else {
+                            format!("Episode {e}")
+                        };
+                        list.push(EpisodeItem {
+                            season: s,
+                            number: e,
+                            title: real_ep_title,
+                            duration: doc
+                                .duration()
+                                .map(|d| format!("{} min", ((d / 60.0) as u64).max(1)))
+                                .unwrap_or_else(|| "HD".to_string()),
+                            chat_id,
+                            message_id: msg_id,
+                            stream_url: stream_url.clone(),
+                            overview: None,
+                            thumbnail_url: None,
+                            air_date: None,
+                            variants: vec![incoming_variant.clone()],
+                        });
+                        list.sort_by_key(|ep| (ep.season, ep.number));
+                        list.clone()
+                    }
                 } else {
                     if !seen_movies.insert(canonical_id.clone()) {
                         REINDEX_DEDUPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(pg) = &state.pg {
+                            let all = pg.list_items().await;
+                            if let Some(mut existing) = all.into_iter().find(|it| it.id == canonical_id) {
+                                metadata::merge_variant(&mut existing.variants, incoming_variant.clone());
+                                let _ = pg.upsert_item(&existing).await;
+                            }
+                        } else if let Ok(all) = state.db.list_items() {
+                            if let Some(mut existing) = all.into_iter().find(|it| it.id == canonical_id) {
+                                metadata::merge_variant(&mut existing.variants, incoming_variant.clone());
+                                let _ = state.db.upsert_item(&existing);
+                            }
+                        }
                         continue;
                     }
                     Vec::new()
@@ -884,7 +905,7 @@ async fn start_reindex(
                     stream_url,
                     metadata_source: resolved.source,
                     episodes,
-                    variants: Vec::new(),
+                    variants: if parsed.is_series { Vec::new() } else { vec![incoming_variant] },
                 };
 
                 if let Some(pg) = &state.pg {
