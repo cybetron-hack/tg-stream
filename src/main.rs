@@ -381,7 +381,7 @@ async fn telegram_webhook(
         let admin_id = std::env::var("ADMIN_TELEGRAM_USER_ID")
             .ok()
             .and_then(|s| s.trim().parse::<i64>().ok());
-        let bot_token = std::env::var("TELEGRAM_BOT_TOKEN").ok().filter(|s| !s.trim().is_empty());
+        let bot_token = state.config.telegram_bot_token.clone();
         if admin_id != Some(cb.from.id) {
             if let Some(tok) = bot_token {
                 let _ = state
@@ -1704,7 +1704,7 @@ async fn auth_register(
     }
     // Notify admin in Telegram with Approve / Reject inline buttons
     if let (Some(tok), Some(admin_id)) = (
-        std::env::var("TELEGRAM_BOT_TOKEN").ok().filter(|s| !s.trim().is_empty()),
+        state.config.telegram_bot_token.clone(),
         std::env::var("ADMIN_TELEGRAM_USER_ID").ok().and_then(|s| s.trim().parse::<i64>().ok()),
     ) {
         let msg_text = format!(
@@ -1719,7 +1719,7 @@ async fn auth_register(
         });
         let http = state.http.clone();
         tokio::spawn(async move {
-            let _ = http
+            match http
                 .post(format!("https://api.telegram.org/bot{tok}/sendMessage"))
                 .json(&json!({
                     "chat_id": admin_id,
@@ -1727,8 +1727,21 @@ async fn auth_register(
                     "reply_markup": reply_markup,
                 }))
                 .send()
-                .await;
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    info!("Sent Telegram approval request to admin {admin_id}");
+                }
+                Ok(r) => {
+                    warn!("Telegram approval sendMessage failed: HTTP {}", r.status());
+                }
+                Err(e) => {
+                    warn!("Telegram approval sendMessage error: {e}");
+                }
+            }
         });
+    } else {
+        warn!("Skipping Telegram approval notification: missing bot token or ADMIN_TELEGRAM_USER_ID");
     }
 
     (
