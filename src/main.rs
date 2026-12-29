@@ -11,9 +11,10 @@ mod subtitles;
 mod upcoming;
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -158,15 +159,24 @@ async fn main() {
         });
     }
 
+    let protected_routes = Router::new()
+        .route("/tg-stream/catalog", get(get_catalog))
+        .route("/tg-stream/search", get(search_catalog))
+        .route("/tg-stream/progress", get(get_progress).post(save_progress))
+        .route("/tg-stream/subtitles/:imdb_id", get(get_subtitles))
+        .route("/tg-stream/upcoming", get(get_upcoming))
+        .route("/tg-stream/trailer/:kind/:tmdb_id", get(get_trailer))
+        .route(
+            "/tg-stream/stream/:chat_id/:message_id/video.mp4",
+            get(stream_placeholder),
+        )
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
     let app = Router::new()
         .route("/ping", get(ping))
         .route("/keepalive", get(ping))
         .route("/heartbeat", get(ping))
         .route("/health", get(health))
-        .route("/tg-stream/catalog", get(get_catalog))
-        .route("/tg-stream/search", get(search_catalog))
-        .route("/tg-stream/progress", get(get_progress).post(save_progress))
-        .route("/tg-stream/subtitles/:imdb_id", get(get_subtitles))
         .route("/tg-stream/review", get(get_review_queue))
         .route("/tg-stream/telegram-webhook", post(telegram_webhook))
         .route("/tg-stream/reconcile", post(reconcile))
@@ -186,13 +196,8 @@ async fn main() {
         .route("/tg-stream/admin/users/reset-password", post(admin_reset_password))
         .route("/tg-stream/admin/users/expiry", post(admin_set_expiry))
         .route("/tg-stream/auth/avatar/jishnu.png", get(serve_jishnu_avatar))
-        .route("/tg-stream/upcoming", get(get_upcoming))
         .route("/tg-stream/item/:id", axum::routing::delete(delete_item))
-        .route("/tg-stream/trailer/:kind/:tmdb_id", get(get_trailer))
-        .route(
-            "/tg-stream/stream/:chat_id/:message_id/video.mp4",
-            get(stream_placeholder),
-        )
+        .merge(protected_routes)
         .layer(CorsLayer::permissive())
         .with_state(state);
 
@@ -200,6 +205,37 @@ async fn main() {
     info!("apex-tg-rust listening on http://{addr}");
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind failed");
     axum::serve(listener, app).await.expect("server failed");
+}
+
+async fn require_auth(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let bearer = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let query_tok = req.uri().query().and_then(|q| {
+        q.split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .find(|(k, _)| *k == "token")
+            .map(|(_, v)| v.trim())
+            .filter(|s| !s.is_empty())
+    });
+    let Some(token) = bearer.or(query_tok) else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    let Some(pg) = &state.pg else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    if pg.verify_token(token).await.is_none() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(next.run(req).await)
 }
 
 async fn ping() -> impl IntoResponse {
