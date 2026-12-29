@@ -178,6 +178,7 @@ async fn main() {
         .route("/tg-stream/overrides", get(list_overrides))
         .route("/tg-stream/auth/login", post(auth_login))
         .route("/tg-stream/auth/register", post(auth_register))
+        .route("/tg-stream/engine/config", get(engine_config))
         .route("/tg-stream/admin/users", get(admin_list_users).post(admin_create_user))
         .route("/tg-stream/admin/users/revoke", post(admin_revoke_user))
         .route("/tg-stream/admin/users/restore", post(admin_restore_user))
@@ -1550,6 +1551,50 @@ async fn auth_register(
         ),
         None => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": "Could not issue session" }))),
     }
+}
+
+async fn engine_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let bearer = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+    let Some(pg) = &state.pg else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false, "error": "Database unavailable" })));
+    };
+    if pg.verify_token(bearer).await.is_none() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": "unauthorized" })));
+    }
+    let Some(api_id) = state.config.telegram_api_id.as_deref() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false, "error": "api_id not configured" })));
+    };
+    let Some(api_hash) = state.config.telegram_api_hash.as_deref() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false, "error": "api_hash not configured" })));
+    };
+    let mut tokens = state.config.multi_bot_tokens.clone();
+    if tokens.is_empty() {
+        if let Some(primary) = state.config.telegram_bot_token.as_deref() {
+            tokens.push(primary.to_string());
+        }
+    }
+    let channel = std::env::var("TELEGRAM_CHANNEL_USERNAME")
+        .unwrap_or_else(|_| "jellyfinx".to_string())
+        .trim_start_matches('@')
+        .to_string();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "api_id": api_id,
+            "api_hash": api_hash,
+            "bot_tokens": tokens.join(","),
+            "channel": channel,
+        })),
+    )
 }
 
 async fn admin_list_users(
