@@ -353,6 +353,7 @@ async fn telegram_webhook(
         overview: None,
         thumbnail_url: None,
         air_date: None,
+        variants: Vec::new(),
     };
 
     let existing_items = match &state.pg {
@@ -398,6 +399,7 @@ async fn telegram_webhook(
         stream_url,
         metadata_source: resolved.source,
         episodes,
+        variants: Vec::new(),
     };
 
     if let Some(pg) = &state.pg {
@@ -757,6 +759,7 @@ async fn start_reindex(
                         overview: None,
                         thumbnail_url: None,
                         air_date: None,
+                        variants: Vec::new(),
                     });
                     list.sort_by_key(|ep| (ep.season, ep.number));
                     list.clone()
@@ -790,6 +793,7 @@ async fn start_reindex(
                     stream_url,
                     metadata_source: resolved.source,
                     episodes,
+                    variants: Vec::new(),
                 };
 
                 if let Some(pg) = &state.pg {
