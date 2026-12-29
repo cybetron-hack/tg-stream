@@ -1418,10 +1418,68 @@ async fn stream_placeholder(
     let range_header = headers
         .get(axum::http::header::RANGE)
         .and_then(|v| v.to_str().ok());
-    state
+    let resp = state
         .mtproto
         .stream_video(chat_id, message_id, range_header, &state.pool, &state.cache)
-        .await
+        .await;
+    if resp.status() == StatusCode::NOT_FOUND {
+        let prune_pg = state.pg.clone();
+        let prune_db = state.db.clone();
+        tokio::spawn(async move {
+            prune_deleted_message(prune_pg, prune_db, chat_id, message_id).await;
+        });
+    }
+    resp
+}
+
+async fn prune_deleted_message(
+    pg: Option<pg::PgCatalog>,
+    db: db::CatalogDb,
+    chat_id: i64,
+    message_id: i64,
+) {
+    let items = match &pg {
+        Some(p) => p.list_items().await,
+        None => db.list_items().unwrap_or_default(),
+    };
+    for mut item in items {
+        let orig_variants = item.variants.len();
+        item.variants.retain(|v| !(v.chat_id == chat_id && v.message_id == message_id));
+        let orig_eps = item.episodes.len();
+        for ep in &mut item.episodes {
+            ep.variants.retain(|v| !(v.chat_id == chat_id && v.message_id == message_id));
+        }
+        item.episodes.retain(|ep| !(ep.chat_id == chat_id && ep.message_id == message_id && ep.variants.is_empty()));
+        let top_removed = item.chat_id == chat_id && item.message_id == message_id;
+        let changed = top_removed || item.variants.len() != orig_variants || item.episodes.len() != orig_eps;
+        if !changed {
+            continue;
+        }
+        if item.episodes.is_empty() && item.variants.is_empty() && top_removed {
+            info!("Pruning deleted Telegram item {} (chat={chat_id}, msg={message_id})", item.id);
+            let _ = db.delete_item(&item.id);
+            if let Some(ref p) = pg {
+                let _ = p.delete_item(&item.id).await;
+            }
+        } else {
+            if top_removed {
+                if let Some(next_v) = item.variants.first() {
+                    item.chat_id = next_v.chat_id;
+                    item.message_id = next_v.message_id;
+                    item.stream_url = next_v.stream_url.clone();
+                } else if let Some(next_ep) = item.episodes.first() {
+                    item.chat_id = next_ep.chat_id;
+                    item.message_id = next_ep.message_id;
+                    item.stream_url = next_ep.stream_url.clone();
+                }
+            }
+            info!("Updated item {} after removing deleted Telegram msg={message_id}", item.id);
+            let _ = db.upsert_item(&item);
+            if let Some(ref p) = pg {
+                let _ = p.upsert_item(&item).await;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
