@@ -115,9 +115,18 @@ pub struct TelegramWebhookUpdate {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct TelegramUser {
+    pub id: i64,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct TelegramMessage {
     pub message_id: i64,
     pub chat: TelegramChat,
+    #[serde(default)]
+    pub from: Option<TelegramUser>,
+    #[serde(default)]
+    pub text: Option<String>,
     pub caption: Option<String>,
     pub video: Option<TelegramMediaFile>,
     pub document: Option<TelegramMediaFile>,

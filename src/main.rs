@@ -301,6 +301,34 @@ async fn telegram_webhook(
         None => return (StatusCode::OK, Json(json!({ "ok": true, "ignored": true }))),
     };
 
+    // Handle admin slash commands strictly from ADMIN_TELEGRAM_USER_ID
+    if let Some(text) = msg.text.as_deref() {
+        let trimmed = text.trim();
+        if trimmed.starts_with('/') {
+            let admin_id = std::env::var("ADMIN_TELEGRAM_USER_ID")
+                .ok()
+                .and_then(|v| v.trim().parse::<i64>().ok());
+            let from_id = msg.from.as_ref().map(|u| u.id);
+            if admin_id.is_some() && from_id == admin_id {
+                let reply = handle_admin_bot_command(&state, trimmed).await;
+                if let Some(bot_token) = state.config.telegram_bot_token.as_deref() {
+                    let url = format!("https://api.telegram.org/bot{bot_token}/sendMessage");
+                    let _ = state
+                        .http
+                        .post(&url)
+                        .json(&json!({
+                            "chat_id": msg.chat.id,
+                            "text": reply,
+                        }))
+                        .send()
+                        .await;
+                }
+                return (StatusCode::OK, Json(json!({ "ok": true, "command": true })));
+            }
+            return (StatusCode::OK, Json(json!({ "ok": true, "ignored": "unauthorized_command" })));
+        }
+    }
+
     if !state.config.allowed_chat_ids.is_empty()
         && !state.config.allowed_chat_ids.contains(&msg.chat.id)
     {
@@ -1483,5 +1511,118 @@ async fn admin_set_expiry(
     match pg.set_user_expiry(&req.email, req.expires_at).await {
         Ok(n) => (StatusCode::OK, Json(json!({ "ok": true, "updated": n }))),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": err.to_string() }))),
+    }
+}
+
+async fn handle_admin_bot_command(state: &AppState, text: &str) -> String {
+    let Some(pg) = &state.pg else {
+        return "Postgres is unavailable right now.".to_string();
+    };
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    let cmd = parts.first().copied().unwrap_or("").split('@').next().unwrap_or("").to_ascii_lowercase();
+    match cmd.as_str() {
+        "/start" | "/help" => {
+            "Admin Commands:\n\
+             /users - List all users\n\
+             /adduser <email> <password> [name]\n\
+             /revoke <email> - Ban & kick user\n\
+             /restore <email> - Re-enable user\n\
+             /kick <email> - Force logout\n\
+             /resetpass <email> <newpass>\n\
+             /expire <email> <days>d|off".to_string()
+        }
+        "/users" => {
+            let users = pg.list_users().await;
+            if users.is_empty() {
+                return "No users found.".to_string();
+            }
+            let mut out = format!("Users ({}):\n", users.len());
+            for u in users {
+                let status = if u.is_active { "Active" } else { "Revoked" };
+                out.push_str(&format!("• {} ({}) [{}]\n", u.email, u.display_name, status));
+            }
+            out
+        }
+        "/adduser" => {
+            if parts.len() < 3 {
+                return "Usage: /adduser <email> <password> [name]".to_string();
+            }
+            let email = parts[1];
+            let pass = parts[2];
+            let name = if parts.len() > 3 { parts[3..].join(" ") } else { "Member".to_string() };
+            match pg.create_user(email, pass, &name, "user").await {
+                Ok(()) => format!("Created/updated user: {email} ({name})"),
+                Err(e) => format!("Error: {e}"),
+            }
+        }
+        "/revoke" => {
+            let Some(email) = parts.get(1) else {
+                return "Usage: /revoke <email>".to_string();
+            };
+            match pg.set_user_active(email, false).await {
+                Ok(0) => format!("User not found: {email}"),
+                Ok(_) => format!("Revoked & kicked: {email}"),
+                Err(e) => format!("Error: {e}"),
+            }
+        }
+        "/restore" => {
+            let Some(email) = parts.get(1) else {
+                return "Usage: /restore <email>".to_string();
+            };
+            match pg.set_user_active(email, true).await {
+                Ok(0) => format!("User not found: {email}"),
+                Ok(_) => format!("Restored access: {email}"),
+                Err(e) => format!("Error: {e}"),
+            }
+        }
+        "/kick" => {
+            let Some(email) = parts.get(1) else {
+                return "Usage: /kick <email>".to_string();
+            };
+            match pg.kick_user(email).await {
+                Ok(0) => format!("User not found: {email}"),
+                Ok(_) => format!("Kicked (forced logout): {email}"),
+                Err(e) => format!("Error: {e}"),
+            }
+        }
+        "/resetpass" => {
+            if parts.len() < 3 {
+                return "Usage: /resetpass <email> <newpass>".to_string();
+            }
+            match pg.reset_user_password(parts[1], parts[2]).await {
+                Ok(0) => format!("User not found: {}", parts[1]),
+                Ok(_) => format!("Password reset & logged out: {}", parts[1]),
+                Err(e) => format!("Error: {e}"),
+            }
+        }
+        "/expire" => {
+            if parts.len() < 3 {
+                return "Usage: /expire <email> <days>d|off".to_string();
+            }
+            let email = parts[1];
+            let exp_arg = parts[2].to_ascii_lowercase();
+            let expires_at = if exp_arg == "off" || exp_arg == "none" {
+                None
+            } else {
+                let days: i64 = match exp_arg.trim_end_matches('d').parse() {
+                    Ok(d) if d > 0 => d,
+                    _ => return "Invalid duration. Use e.g. 30d or off.".to_string(),
+                };
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64;
+                Some(now + days * 86_400)
+            };
+            match pg.set_user_expiry(email, expires_at).await {
+                Ok(0) => format!("User not found: {email}"),
+                Ok(_) => match expires_at {
+                    None => format!("Expiry removed for: {email}"),
+                    Some(_) => format!("Set expiry ({exp_arg}) for: {email}"),
+                },
+                Err(e) => format!("Error: {e}"),
+            }
+        }
+        _ => "Unknown command. Send /help for available commands.".to_string(),
     }
 }
