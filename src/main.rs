@@ -339,6 +339,14 @@ async fn telegram_webhook(
             .unwrap_or_else(|| format!("{}_{}", msg.chat.id, msg.message_id))
     };
 
+    let incoming_variant = metadata::parse_stream_variant(
+        &raw_label,
+        media.file_size.unwrap_or(0),
+        msg.chat.id,
+        msg.message_id,
+        stream_url.clone(),
+    );
+
     let new_episode = EpisodeItem {
         season: parsed.season.unwrap_or(1),
         number: parsed.episode.unwrap_or(1),
@@ -353,25 +361,43 @@ async fn telegram_webhook(
         overview: None,
         thumbnail_url: None,
         air_date: None,
-        variants: Vec::new(),
+        variants: vec![incoming_variant.clone()],
     };
 
     let existing_items = match &state.pg {
         Some(pg) => pg.list_items().await,
         None => state.db.list_items().unwrap_or_default(),
     };
+    let existing_item = existing_items
+        .into_iter()
+        .find(|existing| existing.id == canonical_id);
+
+    let mut movie_variants = existing_item
+        .as_ref()
+        .map(|e| e.variants.clone())
+        .unwrap_or_default();
+    if !parsed.is_series {
+        metadata::merge_variant(&mut movie_variants, incoming_variant.clone());
+    }
+
     let mut episodes = if parsed.is_series {
-        existing_items
-            .into_iter()
-            .find(|existing| existing.id == canonical_id)
+        existing_item
             .map(|existing| existing.episodes)
             .unwrap_or_default()
     } else {
         Vec::new()
     };
-    episodes.retain(|ep| !(ep.chat_id == new_episode.chat_id && ep.message_id == new_episode.message_id));
-    episodes.push(new_episode);
-    episodes.sort_by_key(|ep| (ep.season, ep.number));
+    if parsed.is_series {
+        if let Some(ep) = episodes
+            .iter_mut()
+            .find(|ep| ep.season == new_episode.season && ep.number == new_episode.number)
+        {
+            metadata::merge_variant(&mut ep.variants, incoming_variant.clone());
+        } else {
+            episodes.push(new_episode);
+        }
+        episodes.sort_by_key(|ep| (ep.season, ep.number));
+    }
 
     let item = CatalogItem {
         id: canonical_id,
@@ -399,7 +425,7 @@ async fn telegram_webhook(
         stream_url,
         metadata_source: resolved.source,
         episodes,
-        variants: Vec::new(),
+        variants: movie_variants,
     };
 
     if let Some(pg) = &state.pg {
