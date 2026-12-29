@@ -132,7 +132,7 @@ async fn main() {
     if state.config.tmdb_api_key.is_some() {
         let enrich_http = state.http.clone();
         let enrich_ops_key = state.config.ops_key.clone();
-        let reindex_url = format!("http://127.0.0.1:{port}/tg-stream/reindex?start_id=1&end_id=2000");
+        let reindex_url = format!("http://127.0.0.1:{port}/tg-stream/reindex?start_id=1");
         let enrich_url = format!("http://127.0.0.1:{port}/tg-stream/enrich");
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
@@ -698,7 +698,7 @@ async fn start_reindex(
     REINDEX_DEDUPED.store(0, std::sync::atomic::Ordering::Relaxed);
 
     let start_id = q.start_id.unwrap_or(1).max(1);
-    let end_id = q.end_id.unwrap_or(2000).max(start_id);
+    let end_id = q.end_id.map(|e| e.max(start_id));
     let should_wipe = q.wipe.unwrap_or(false);
 
     tokio::spawn(async move {
@@ -730,8 +730,17 @@ async fn start_reindex(
         let mut season_titles_cache =
             std::collections::HashMap::<(u64, u32), std::collections::HashMap<u32, String>>::new();
         let mut batch_start = start_id;
-        while batch_start <= end_id {
-            let batch_end = (batch_start + 99).min(end_id);
+        let mut empty_batches = 0usize;
+        loop {
+            if let Some(limit) = end_id {
+                if batch_start > limit {
+                    break;
+                }
+            }
+            let batch_end = match end_id {
+                Some(limit) => (batch_start + 99).min(limit),
+                None => batch_start + 99,
+            };
             let ids: Vec<i32> = (batch_start..=batch_end).collect();
             batch_start = batch_end + 1;
             REINDEX_SCANNED.fetch_add(ids.len(), std::sync::atomic::Ordering::Relaxed);
@@ -739,6 +748,17 @@ async fn start_reindex(
             let Ok(messages) = client.get_messages_by_id(&chat, &ids).await else {
                 continue;
             };
+            if end_id.is_none() {
+                if messages.iter().all(|m| m.is_none()) {
+                    empty_batches += 1;
+                    if empty_batches >= 3 {
+                        break;
+                    }
+                    continue;
+                } else {
+                    empty_batches = 0;
+                }
+            }
             for msg in messages.into_iter().flatten() {
                 let Some(grammers_client::types::Media::Document(doc)) = msg.media() else {
                     continue;
