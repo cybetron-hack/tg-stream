@@ -47,6 +47,16 @@ pub struct PgCatalog {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UserSummary {
+    pub email: String,
+    pub display_name: String,
+    pub role: String,
+    pub is_active: bool,
+    pub expires_at: Option<i64>,
+    pub last_login_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MetadataOverride {
     pub item_id: String,
     pub normalized_key: Option<String>,
@@ -89,6 +99,18 @@ impl PgCatalog {
         let _ = sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_image_url TEXT")
             .execute(&self.pool)
             .await;
+        let _ = sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE")
+            .execute(&self.pool)
+            .await;
+        let _ = sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user'")
+            .execute(&self.pool)
+            .await;
+        let _ = sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS expires_at BIGINT")
+            .execute(&self.pool)
+            .await;
+        let _ = sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at BIGINT")
+            .execute(&self.pool)
+            .await;
 
         if let (Ok(admin_email), Ok(admin_pass)) = (
             std::env::var("ADMIN_EMAIL"),
@@ -125,12 +147,27 @@ impl PgCatalog {
     ) -> Option<(String, Option<String>, String)> {
         let norm_email = email.trim().to_ascii_lowercase();
         let row = sqlx::query(
-            "SELECT password_hash, display_name, profile_image_url FROM users WHERE LOWER(email) = $1",
+            "SELECT password_hash, display_name, profile_image_url, is_active, expires_at
+             FROM users WHERE LOWER(email) = $1",
         )
         .bind(&norm_email)
         .fetch_optional(&self.pool)
         .await
         .ok()??;
+        let is_active: bool = row.try_get("is_active").unwrap_or(true);
+        if !is_active {
+            return None;
+        }
+        let expires_at: Option<i64> = row.try_get("expires_at").ok().flatten();
+        if let Some(exp) = expires_at {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            if now >= exp {
+                return None;
+            }
+        }
         let stored_hash: String = row.try_get("password_hash").ok()?;
         let mut needs_rehash = false;
         let valid = if stored_hash.starts_with("$argon2") {
@@ -166,13 +203,157 @@ impl PgCatalog {
         let profile_image_url: Option<String> = row.try_get("profile_image_url").ok().flatten();
         let token = generate_session_token();
         let _ = sqlx::query(
-            "UPDATE users SET auth_token = $1, updated_at = EXTRACT(EPOCH FROM NOW())::BIGINT WHERE LOWER(email) = $2",
+            "UPDATE users
+             SET auth_token = $1,
+                 last_login_at = EXTRACT(EPOCH FROM NOW())::BIGINT,
+                 updated_at = EXTRACT(EPOCH FROM NOW())::BIGINT
+             WHERE LOWER(email) = $2",
         )
         .bind(&token)
         .bind(&norm_email)
         .execute(&self.pool)
         .await;
         Some((display_name, profile_image_url, token))
+    }
+
+    /// Verifies a session token is active and not expired; returns (email, role).
+    pub async fn verify_token(&self, token: &str) -> Option<(String, String)> {
+        let tok = token.trim();
+        if tok.is_empty() {
+            return None;
+        }
+        let row = sqlx::query(
+            "SELECT email, role, is_active, expires_at FROM users WHERE auth_token = $1",
+        )
+        .bind(tok)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()??;
+        if !row.try_get::<bool, _>("is_active").unwrap_or(false) {
+            return None;
+        }
+        let expires_at: Option<i64> = row.try_get("expires_at").ok().flatten();
+        if let Some(exp) = expires_at {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            if now >= exp {
+                return None;
+            }
+        }
+        let email: String = row.try_get("email").ok()?;
+        let role: String = row.try_get("role").unwrap_or_else(|_| "user".to_string());
+        Some((email, role))
+    }
+
+    pub async fn create_user(
+        &self,
+        email: &str,
+        password: &str,
+        display_name: &str,
+        role: &str,
+    ) -> Result<(), sqlx::Error> {
+        let norm_email = email.trim().to_ascii_lowercase();
+        let hash = hash_password(password);
+        sqlx::query(
+            "INSERT INTO users (email, password_hash, display_name, role, is_active, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, TRUE, EXTRACT(EPOCH FROM NOW())::BIGINT, EXTRACT(EPOCH FROM NOW())::BIGINT)
+             ON CONFLICT(email) DO UPDATE SET
+               password_hash = EXCLUDED.password_hash,
+               display_name = EXCLUDED.display_name,
+               role = EXCLUDED.role,
+               is_active = TRUE,
+               auth_token = NULL,
+               updated_at = EXTRACT(EPOCH FROM NOW())::BIGINT",
+        )
+        .bind(&norm_email)
+        .bind(&hash)
+        .bind(display_name.trim())
+        .bind(role)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_user_active(&self, email: &str, active: bool) -> Result<u64, sqlx::Error> {
+        let norm_email = email.trim().to_ascii_lowercase();
+        let res = if active {
+            sqlx::query(
+                "UPDATE users SET is_active = TRUE, updated_at = EXTRACT(EPOCH FROM NOW())::BIGINT WHERE LOWER(email) = $1",
+            )
+            .bind(&norm_email)
+            .execute(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "UPDATE users SET is_active = FALSE, auth_token = NULL, updated_at = EXTRACT(EPOCH FROM NOW())::BIGINT WHERE LOWER(email) = $1",
+            )
+            .bind(&norm_email)
+            .execute(&self.pool)
+            .await?
+        };
+        Ok(res.rows_affected())
+    }
+
+    pub async fn kick_user(&self, email: &str) -> Result<u64, sqlx::Error> {
+        let norm_email = email.trim().to_ascii_lowercase();
+        let res = sqlx::query(
+            "UPDATE users SET auth_token = NULL, updated_at = EXTRACT(EPOCH FROM NOW())::BIGINT WHERE LOWER(email) = $1",
+        )
+        .bind(&norm_email)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn reset_user_password(&self, email: &str, new_password: &str) -> Result<u64, sqlx::Error> {
+        let norm_email = email.trim().to_ascii_lowercase();
+        let hash = hash_password(new_password);
+        let res = sqlx::query(
+            "UPDATE users SET password_hash = $1, auth_token = NULL, updated_at = EXTRACT(EPOCH FROM NOW())::BIGINT WHERE LOWER(email) = $2",
+        )
+        .bind(&hash)
+        .bind(&norm_email)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn set_user_expiry(&self, email: &str, expires_at: Option<i64>) -> Result<u64, sqlx::Error> {
+        let norm_email = email.trim().to_ascii_lowercase();
+        let res = sqlx::query(
+            "UPDATE users SET expires_at = $1, updated_at = EXTRACT(EPOCH FROM NOW())::BIGINT WHERE LOWER(email) = $2",
+        )
+        .bind(expires_at)
+        .bind(&norm_email)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn list_users(&self) -> Vec<UserSummary> {
+        let Ok(rows) = sqlx::query(
+            "SELECT email, display_name, role, is_active, expires_at, last_login_at
+             FROM users ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        else {
+            return Vec::new();
+        };
+        rows.into_iter()
+            .filter_map(|r| {
+                Some(UserSummary {
+                    email: r.try_get("email").ok()?,
+                    display_name: r.try_get("display_name").unwrap_or_default(),
+                    role: r.try_get("role").unwrap_or_else(|_| "user".to_string()),
+                    is_active: r.try_get("is_active").unwrap_or(true),
+                    expires_at: r.try_get("expires_at").ok().flatten(),
+                    last_login_at: r.try_get("last_login_at").ok().flatten(),
+                })
+            })
+            .collect()
     }
 
     pub async fn upsert_item(&self, item: &CatalogItem) -> Result<(), sqlx::Error> {
