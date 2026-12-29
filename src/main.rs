@@ -404,7 +404,11 @@ async fn telegram_webhook(
         if let Some(pg) = &state.pg {
             let _ = pg.set_approval_status(&target_email, approved).await;
         }
-        let label = if approved { "✅ Approved" } else { "❌ Rejected" };
+        let (label, access_line) = if approved {
+            ("✅ Account Approved", "🔓 Access: Granted")
+        } else {
+            ("❌ Account Rejected", "🔒 Access: Denied")
+        };
         if let Some(tok) = bot_token {
             let _ = state
                 .http
@@ -419,7 +423,7 @@ async fn telegram_webhook(
                     .json(&json!({
                         "chat_id": m.chat.id,
                         "message_id": m.message_id,
-                        "text": format!("{label}\nEmail: {target_email}"),
+                        "text": format!("{label}\n━━━━━━━━━━━━━━━━━━━━\n📧 Email: {target_email}\n{access_line}"),
                     }))
                     .send()
                     .await;
@@ -1708,8 +1712,7 @@ async fn auth_register(
         std::env::var("ADMIN_TELEGRAM_USER_ID").ok().and_then(|s| s.trim().parse::<i64>().ok()),
     ) {
         let msg_text = format!(
-            "🆕 New Account Request\n\nName: {}\nEmail: {}",
-            name, email
+            "🆕 New Account Request\n━━━━━━━━━━━━━━━━━━━━\n👤 Name: {name}\n📧 Email: {email}\n⏳ Status: Pending Approval"
         );
         let reply_markup = json!({
             "inline_keyboard": [[
@@ -1946,10 +1949,11 @@ async fn handle_admin_bot_command(state: &AppState, text: &str) -> String {
             if users.is_empty() {
                 return "No users found.".to_string();
             }
-            let mut out = format!("Users ({}):\n", users.len());
-            for u in users {
-                let status = if u.is_active { "Active" } else { "Revoked" };
-                out.push_str(&format!("• {} ({}) [{}]\n", u.email, u.display_name, status));
+            let mut out = format!("👥 Registered Users ({})\n━━━━━━━━━━━━━━━━━━━━\n", users.len());
+            for (idx, u) in users.into_iter().enumerate() {
+                let status = if u.is_active { "✅ Active" } else { "⛔ Revoked" };
+                let name = if u.display_name.trim().is_empty() { "Unnamed" } else { u.display_name.trim() };
+                out.push_str(&format!("\n{}. {}\n   📧 {}\n   {}\n", idx + 1, name, u.email, status));
             }
             out
         }
