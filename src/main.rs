@@ -1535,8 +1535,17 @@ async fn auth_register(
     let Some(pg) = &state.pg else {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false, "error": "Database unavailable" })));
     };
-    if let Err(err) = pg.create_user(&email, &req.password, name, "user").await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": err.to_string() })));
+    match pg.register_user(&email, &req.password, name).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "ok": false, "error": "An account with this email already exists" })),
+            );
+        }
+        Err(err) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": err.to_string() })));
+        }
     }
     match pg.verify_login(&email, &req.password).await {
         Some((display_name, profile_image_url, token)) => (

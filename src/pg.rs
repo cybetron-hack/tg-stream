@@ -276,6 +276,28 @@ impl PgCatalog {
         Ok(())
     }
 
+    /// Insert-only user registration; returns Ok(false) if the email already exists.
+    pub async fn register_user(
+        &self,
+        email: &str,
+        password: &str,
+        display_name: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let norm_email = email.trim().to_ascii_lowercase();
+        let hash = hash_password(password);
+        let res = sqlx::query(
+            "INSERT INTO users (email, password_hash, display_name, role, is_active, created_at, updated_at)
+             VALUES ($1, $2, $3, 'user', TRUE, EXTRACT(EPOCH FROM NOW())::BIGINT, EXTRACT(EPOCH FROM NOW())::BIGINT)
+             ON CONFLICT(email) DO NOTHING",
+        )
+        .bind(&norm_email)
+        .bind(&hash)
+        .bind(display_name.trim())
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn set_user_active(&self, email: &str, active: bool) -> Result<u64, sqlx::Error> {
         let norm_email = email.trim().to_ascii_lowercase();
         let res = if active {
