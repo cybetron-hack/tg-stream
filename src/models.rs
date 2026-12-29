@@ -13,6 +13,8 @@ pub struct StreamVariant {
     pub file_size: u64,          // bytes
     #[serde(default)]
     pub file_size_label: String, // e.g. "1.8 GB", "950 MB"
+    #[serde(default)]
+    pub file_name: String,       // exact Telegram filename e.g. "Cosmic.Samson.2026.1080p.WEB-DL.mkv"
     pub chat_id: i64,
     pub message_id: i64,
     pub stream_url: String,

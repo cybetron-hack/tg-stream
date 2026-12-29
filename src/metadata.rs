@@ -1190,6 +1190,7 @@ pub fn parse_stream_variant(
         codec: tags.join(" · "),
         file_size,
         file_size_label: format_file_size(file_size),
+        file_name: raw_name.trim().to_string(),
         chat_id,
         message_id,
         stream_url,
