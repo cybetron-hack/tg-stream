@@ -127,14 +127,24 @@ async fn main() {
         upcoming_cache,
     };
 
-    // Auto-run /tg-stream/enrich 30s after each startup/deploy and then every 24 hours
+    // Auto-run /tg-stream/reindex then /tg-stream/enrich 30s after startup and every 24 hours
     if state.config.tmdb_api_key.is_some() {
         let enrich_http = state.http.clone();
         let enrich_ops_key = state.config.ops_key.clone();
+        let reindex_url = format!("http://127.0.0.1:{port}/tg-stream/reindex?start_id=1&end_id=2000");
         let enrich_url = format!("http://127.0.0.1:{port}/tg-stream/enrich");
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             loop {
+                let mut r_req = enrich_http.post(&reindex_url);
+                if let Some(ref key) = enrich_ops_key {
+                    r_req = r_req.bearer_auth(key);
+                }
+                match r_req.send().await {
+                    Ok(r) => info!("Auto-reindex started: HTTP {}", r.status()),
+                    Err(e) => warn!("Auto-reindex request failed: {e}"),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 let mut req = enrich_http.post(&enrich_url);
                 if let Some(ref key) = enrich_ops_key {
                     req = req.bearer_auth(key);
