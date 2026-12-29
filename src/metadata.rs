@@ -1136,19 +1136,53 @@ pub fn parse_stream_variant(
     .to_string();
 
     let mut tags: Vec<&str> = Vec::new();
+    if lower.contains("bluray") || lower.contains("blu-ray") || lower.contains("bdrip") || lower.contains("remux") {
+        tags.push("BluRay");
+    } else if lower.contains("web-dl") || lower.contains("webdl") || lower.contains("web.dl") {
+        tags.push("WEB-DL");
+    } else if lower.contains("webrip") || lower.contains("hdrip") {
+        tags.push("WEBRip");
+    }
     if lower.contains("dovi") || lower.contains("dolby.vision") || lower.contains("dolby vision") || lower.contains(".dv.") || lower.contains(" dv ") {
         tags.push("DV");
     }
-    if lower.contains("hdr10+") || lower.contains("hdr10") || lower.contains("hdr") {
+    if lower.contains("hdr10+") {
+        tags.push("HDR10+");
+    } else if lower.contains("hdr10") || lower.contains("hdr") {
         tags.push("HDR");
     }
     if lower.contains("hevc") || lower.contains("x265") || lower.contains("h265") || lower.contains("h.265") {
         tags.push("HEVC");
     } else if lower.contains("x264") || lower.contains("h264") || lower.contains("h.264") || lower.contains("avc") {
         tags.push("x264");
+    } else if lower.contains("av1") {
+        tags.push("AV1");
     }
     if lower.contains("atmos") {
         tags.push("Atmos");
+    } else if lower.contains("truehd") {
+        tags.push("TrueHD");
+    } else if lower.contains("ddp") || lower.contains("dd+") || lower.contains("eac3") || lower.contains("e-ac3") {
+        tags.push("DD+");
+    } else if lower.contains("dts") {
+        tags.push("DTS");
+    } else if lower.contains("ac3") || lower.contains("dd5") {
+        tags.push("AC3");
+    } else if lower.contains("aac") {
+        tags.push("AAC");
+    }
+    if lower.contains("7.1") {
+        tags.push("7.1");
+    } else if lower.contains("5.1") {
+        tags.push("5.1");
+    }
+    if lower.contains("esub") || lower.contains("msub") || lower.contains("sub") {
+        tags.push("ESub");
+    }
+    if lower.contains("mkv") || lower.ends_with(".mkv") {
+        tags.push("MKV");
+    } else if lower.contains("mp4") || lower.ends_with(".mp4") {
+        tags.push("MP4");
     }
 
     crate::models::StreamVariant {
