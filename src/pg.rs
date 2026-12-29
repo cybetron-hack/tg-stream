@@ -114,6 +114,9 @@ impl PgCatalog {
         let _ = sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_image_url TEXT")
             .execute(&self.pool)
             .await;
+        let _ = sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS approval_status TEXT NOT NULL DEFAULT 'approved'")
+            .execute(&self.pool)
+            .await;
         let _ = sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE")
             .execute(&self.pool)
             .await;
@@ -291,7 +294,7 @@ impl PgCatalog {
         Ok(())
     }
 
-    /// Insert-only user registration; returns Ok(false) if the email already exists.
+    /// Insert-only user registration as pending; returns Ok(false) if the email already exists.
     pub async fn register_user(
         &self,
         email: &str,
@@ -301,8 +304,8 @@ impl PgCatalog {
         let norm_email = email.trim().to_ascii_lowercase();
         let hash = hash_password(password);
         let res = sqlx::query(
-            "INSERT INTO users (email, password_hash, display_name, role, is_active, created_at, updated_at)
-             VALUES ($1, $2, $3, 'user', TRUE, EXTRACT(EPOCH FROM NOW())::BIGINT, EXTRACT(EPOCH FROM NOW())::BIGINT)
+            "INSERT INTO users (email, password_hash, display_name, role, is_active, approval_status, created_at, updated_at)
+             VALUES ($1, $2, $3, 'user', FALSE, 'pending', EXTRACT(EPOCH FROM NOW())::BIGINT, EXTRACT(EPOCH FROM NOW())::BIGINT)
              ON CONFLICT(email) DO NOTHING",
         )
         .bind(&norm_email)
@@ -311,6 +314,36 @@ impl PgCatalog {
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn set_approval_status(&self, email: &str, approved: bool) -> Result<u64, sqlx::Error> {
+        let norm_email = email.trim().to_ascii_lowercase();
+        let res = if approved {
+            sqlx::query(
+                "UPDATE users SET is_active = TRUE, approval_status = 'approved', updated_at = EXTRACT(EPOCH FROM NOW())::BIGINT WHERE email = $1",
+            )
+            .bind(&norm_email)
+            .execute(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "UPDATE users SET is_active = FALSE, approval_status = 'rejected', auth_token = NULL, updated_at = EXTRACT(EPOCH FROM NOW())::BIGINT WHERE email = $1",
+            )
+            .bind(&norm_email)
+            .execute(&self.pool)
+            .await?
+        };
+        Ok(res.rows_affected())
+    }
+
+    pub async fn get_approval_status(&self, email: &str) -> Option<String> {
+        let norm_email = email.trim().to_ascii_lowercase();
+        let row = sqlx::query("SELECT approval_status FROM users WHERE email = $1")
+            .bind(&norm_email)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()??;
+        row.try_get("approval_status").ok()
     }
 
     pub async fn set_user_active(&self, email: &str, active: bool) -> Result<u64, sqlx::Error> {

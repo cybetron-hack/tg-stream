@@ -377,6 +377,57 @@ async fn telegram_webhook(
         }
     }
 
+    if let Some(cb) = update.callback_query {
+        let admin_id = std::env::var("ADMIN_TELEGRAM_USER_ID")
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok());
+        let bot_token = std::env::var("TELEGRAM_BOT_TOKEN").ok().filter(|s| !s.trim().is_empty());
+        if admin_id != Some(cb.from.id) {
+            if let Some(tok) = bot_token {
+                let _ = state
+                    .http
+                    .post(format!("https://api.telegram.org/bot{tok}/answerCallbackQuery"))
+                    .json(&json!({ "callback_query_id": cb.id, "text": "Not authorized.", "show_alert": true }))
+                    .send()
+                    .await;
+            }
+            return (StatusCode::OK, Json(json!({ "ok": false, "error": "not authorized" })));
+        }
+        let data = cb.data.unwrap_or_default();
+        let (approved, target_email) = if let Some(e) = data.strip_prefix("approve:") {
+            (true, e.trim().to_ascii_lowercase())
+        } else if let Some(e) = data.strip_prefix("reject:") {
+            (false, e.trim().to_ascii_lowercase())
+        } else {
+            return (StatusCode::OK, Json(json!({ "ok": true, "ignored": "unknown callback" })));
+        };
+        if let Some(pg) = &state.pg {
+            let _ = pg.set_approval_status(&target_email, approved).await;
+        }
+        let label = if approved { "✅ Approved" } else { "❌ Rejected" };
+        if let Some(tok) = bot_token {
+            let _ = state
+                .http
+                .post(format!("https://api.telegram.org/bot{tok}/answerCallbackQuery"))
+                .json(&json!({ "callback_query_id": cb.id, "text": format!("{label}: {target_email}") }))
+                .send()
+                .await;
+            if let Some(m) = cb.message {
+                let _ = state
+                    .http
+                    .post(format!("https://api.telegram.org/bot{tok}/editMessageText"))
+                    .json(&json!({
+                        "chat_id": m.chat.id,
+                        "message_id": m.message_id,
+                        "text": format!("{label}\nEmail: {target_email}"),
+                    }))
+                    .send()
+                    .await;
+            }
+        }
+        return (StatusCode::OK, Json(json!({ "ok": true, "approved": approved, "email": target_email })));
+    }
+
     let msg = match update.channel_post.or(update.message) {
         Some(m) => m,
         None => return (StatusCode::OK, Json(json!({ "ok": true, "ignored": true }))),
@@ -1255,10 +1306,20 @@ async fn auth_login(
                 "token": token,
             })),
         ),
-        None => (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "ok": false, "error": "Invalid email or password" })),
-        ),
+        None => match pg.get_approval_status(&email).await.as_deref() {
+            Some("pending") => (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "Your account is pending admin approval." })),
+            ),
+            Some("rejected") => (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "Your registration request was declined." })),
+            ),
+            _ => (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "Invalid email or password" })),
+            ),
+        },
     }
 }
 
@@ -1641,19 +1702,45 @@ async fn auth_register(
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": err.to_string() })));
         }
     }
-    match pg.verify_login(&email, &req.password).await {
-        Some((display_name, profile_image_url, token)) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "email": email,
-                "display_name": display_name,
-                "profile_image_url": req.profile_image_url.or(profile_image_url),
-                "token": token,
-            })),
-        ),
-        None => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": "Could not issue session" }))),
+    // Notify admin in Telegram with Approve / Reject inline buttons
+    if let (Some(tok), Some(admin_id)) = (
+        std::env::var("TELEGRAM_BOT_TOKEN").ok().filter(|s| !s.trim().is_empty()),
+        std::env::var("ADMIN_TELEGRAM_USER_ID").ok().and_then(|s| s.trim().parse::<i64>().ok()),
+    ) {
+        let msg_text = format!(
+            "🆕 New Account Request\n\nName: {}\nEmail: {}",
+            name, email
+        );
+        let reply_markup = json!({
+            "inline_keyboard": [[
+                { "text": "✅ Approve", "callback_data": format!("approve:{email}") },
+                { "text": "❌ Reject", "callback_data": format!("reject:{email}") }
+            ]]
+        });
+        let http = state.http.clone();
+        tokio::spawn(async move {
+            let _ = http
+                .post(format!("https://api.telegram.org/bot{tok}/sendMessage"))
+                .json(&json!({
+                    "chat_id": admin_id,
+                    "text": msg_text,
+                    "reply_markup": reply_markup,
+                }))
+                .send()
+                .await;
+        });
     }
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "pending": true,
+            "email": email,
+            "display_name": name,
+            "message": "Registration submitted. Waiting for admin approval.",
+        })),
+    )
 }
 
 async fn engine_config(

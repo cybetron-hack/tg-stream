@@ -114,6 +114,15 @@ pub struct TelegramWebhookUpdate {
     pub update_id: Option<i64>,
     pub channel_post: Option<TelegramMessage>,
     pub message: Option<TelegramMessage>,
+    pub callback_query: Option<TelegramCallbackQuery>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TelegramCallbackQuery {
+    pub id: String,
+    pub from: TelegramUser,
+    pub message: Option<TelegramMessage>,
+    pub data: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
