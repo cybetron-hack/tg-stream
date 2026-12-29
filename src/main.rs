@@ -1470,7 +1470,7 @@ async fn auth_register(
     if req.password.len() < 6 {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Password must be at least 6 characters" })));
     }
-    if name.isEmpty() {
+    if name.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "Name is required" })));
     }
     let Some(pg) = &state.pg else {
