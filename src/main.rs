@@ -146,6 +146,12 @@ async fn main() {
         .route("/tg-stream/override", post(override_item))
         .route("/tg-stream/overrides", get(list_overrides))
         .route("/tg-stream/auth/login", post(auth_login))
+        .route("/tg-stream/admin/users", get(admin_list_users).post(admin_create_user))
+        .route("/tg-stream/admin/users/revoke", post(admin_revoke_user))
+        .route("/tg-stream/admin/users/restore", post(admin_restore_user))
+        .route("/tg-stream/admin/users/kick", post(admin_kick_user))
+        .route("/tg-stream/admin/users/reset-password", post(admin_reset_password))
+        .route("/tg-stream/admin/users/expiry", post(admin_set_expiry))
         .route("/tg-stream/auth/avatar/jishnu.png", get(serve_jishnu_avatar))
         .route("/tg-stream/upcoming", get(get_upcoming))
         .route("/tg-stream/item/:id", axum::routing::delete(delete_item))
@@ -1335,4 +1341,147 @@ async fn stream_placeholder(
         .mtproto
         .stream_video(chat_id, message_id, range_header, &state.pool, &state.cache)
         .await
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminEmailReq {
+    email: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminCreateUserReq {
+    email: String,
+    password: String,
+    display_name: Option<String>,
+    role: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminResetPassReq {
+    email: String,
+    password: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminExpiryReq {
+    email: String,
+    expires_at: Option<i64>,
+}
+
+async fn admin_list_users(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !check_ops_auth(&headers, &state.config.ops_key) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": "unauthorized" })));
+    }
+    let Some(pg) = &state.pg else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false, "error": "Postgres unavailable" })));
+    };
+    let users = pg.list_users().await;
+    (StatusCode::OK, Json(json!({ "ok": true, "count": users.len(), "users": users })))
+}
+
+async fn admin_create_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminCreateUserReq>,
+) -> impl IntoResponse {
+    if !check_ops_auth(&headers, &state.config.ops_key) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": "unauthorized" })));
+    }
+    let Some(pg) = &state.pg else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false, "error": "Postgres unavailable" })));
+    };
+    let name = req.display_name.as_deref().unwrap_or("Member");
+    let role = req.role.as_deref().unwrap_or("user");
+    match pg.create_user(&req.email, &req.password, name, role).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "email": req.email.trim().to_ascii_lowercase() }))),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": err.to_string() }))),
+    }
+}
+
+async fn admin_revoke_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminEmailReq>,
+) -> impl IntoResponse {
+    if !check_ops_auth(&headers, &state.config.ops_key) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": "unauthorized" })));
+    }
+    let Some(pg) = &state.pg else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false, "error": "Postgres unavailable" })));
+    };
+    match pg.set_user_active(&req.email, false).await {
+        Ok(n) => (StatusCode::OK, Json(json!({ "ok": true, "updated": n }))),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": err.to_string() }))),
+    }
+}
+
+async fn admin_restore_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminEmailReq>,
+) -> impl IntoResponse {
+    if !check_ops_auth(&headers, &state.config.ops_key) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": "unauthorized" })));
+    }
+    let Some(pg) = &state.pg else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false, "error": "Postgres unavailable" })));
+    };
+    match pg.set_user_active(&req.email, true).await {
+        Ok(n) => (StatusCode::OK, Json(json!({ "ok": true, "updated": n }))),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": err.to_string() }))),
+    }
+}
+
+async fn admin_kick_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminEmailReq>,
+) -> impl IntoResponse {
+    if !check_ops_auth(&headers, &state.config.ops_key) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": "unauthorized" })));
+    }
+    let Some(pg) = &state.pg else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false, "error": "Postgres unavailable" })));
+    };
+    match pg.kick_user(&req.email).await {
+        Ok(n) => (StatusCode::OK, Json(json!({ "ok": true, "updated": n }))),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": err.to_string() }))),
+    }
+}
+
+async fn admin_reset_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminResetPassReq>,
+) -> impl IntoResponse {
+    if !check_ops_auth(&headers, &state.config.ops_key) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": "unauthorized" })));
+    }
+    let Some(pg) = &state.pg else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false, "error": "Postgres unavailable" })));
+    };
+    match pg.reset_user_password(&req.email, &req.password).await {
+        Ok(n) => (StatusCode::OK, Json(json!({ "ok": true, "updated": n }))),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": err.to_string() }))),
+    }
+}
+
+async fn admin_set_expiry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminExpiryReq>,
+) -> impl IntoResponse {
+    if !check_ops_auth(&headers, &state.config.ops_key) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": "unauthorized" })));
+    }
+    let Some(pg) = &state.pg else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "ok": false, "error": "Postgres unavailable" })));
+    };
+    match pg.set_user_expiry(&req.email, req.expires_at).await {
+        Ok(n) => (StatusCode::OK, Json(json!({ "ok": true, "updated": n }))),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": err.to_string() }))),
+    }
 }
