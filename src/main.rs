@@ -731,6 +731,7 @@ async fn start_reindex(
             std::collections::HashMap::<(u64, u32), std::collections::HashMap<u32, String>>::new();
         let mut batch_start = start_id;
         let mut empty_batches = 0usize;
+        let mut errors = 0u64;
         loop {
             if let Some(limit) = end_id {
                 if batch_start > limit {
@@ -746,8 +747,16 @@ async fn start_reindex(
             REINDEX_SCANNED.fetch_add(ids.len(), std::sync::atomic::Ordering::Relaxed);
 
             let Ok(messages) = client.get_messages_by_id(&chat, &ids).await else {
+                errors += 1;
+                if errors >= 5 {
+                    warn!("Reindex aborting after {errors} consecutive Telegram errors");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5 * errors)).await;
+                batch_start = ids[0]; // retry the same batch
                 continue;
             };
+            errors = 0;
             if end_id.is_none() {
                 if messages.iter().all(|m| m.is_none()) {
                     empty_batches += 1;
