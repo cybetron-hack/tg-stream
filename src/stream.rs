@@ -11,7 +11,7 @@ use grammers_session::Session;
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
-use tokio::sync::OnceCell;
+use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 const CHUNK_SIZE: u64 = 512 * 1024; // 512 KiB (Telegram MTProto max chunk size)
@@ -28,16 +28,16 @@ type MediaCacheVal = (grammers_client::types::Media, u64);
 /// - Automatic per-chunk failover across healthy bots
 #[derive(Clone)]
 pub struct MtprotoStreamer {
-    clients: Arc<OnceCell<HashMap<String, Client>>>,
-    media_cache: Arc<tokio::sync::RwLock<HashMap<MediaCacheKey, MediaCacheVal>>>,
+    clients: Arc<RwLock<HashMap<String, Client>>>,
+    media_cache: Arc<RwLock<HashMap<MediaCacheKey, MediaCacheVal>>>,
     config: Arc<AppConfig>,
 }
 
 impl MtprotoStreamer {
     pub fn new(config: Arc<AppConfig>) -> Self {
         Self {
-            clients: Arc::new(OnceCell::new()),
-            media_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            clients: Arc::new(RwLock::new(HashMap::new())),
+            media_cache: Arc::new(RwLock::new(HashMap::new())),
             config,
         }
     }
@@ -101,53 +101,90 @@ impl MtprotoStreamer {
         Some((id, client))
     }
 
-    /// Connects primary + all JELLYFIN_MULTI_TOKEN* bots in parallel once.
-    pub async fn get_clients(&self) -> &HashMap<String, Client> {
-        self.clients
-            .get_or_init(|| async {
-                let mut map = HashMap::new();
-                let Some(api_id) = self
-                    .config
-                    .telegram_api_id
-                    .as_deref()
-                    .and_then(|s| s.parse::<i32>().ok())
-                else {
-                    return map;
-                };
-                let Some(api_hash) = self.config.telegram_api_hash.clone() else {
-                    return map;
-                };
+    /// Reconnects a single bot client when Telegram drops its TCP socket (`read 0 bytes`).
+    pub async fn reconnect_one(&self, client_id: &str) {
+        let Some(api_id) = self
+            .config
+            .telegram_api_id
+            .as_deref()
+            .and_then(|s| s.parse::<i32>().ok())
+        else {
+            return;
+        };
+        let Some(api_hash) = self.config.telegram_api_hash.clone() else {
+            return;
+        };
+        let token = if client_id == "primary" {
+            self.config.telegram_bot_token.clone()
+        } else if let Some(idx) = client_id
+            .strip_prefix("multi_")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|i| *i >= 1)
+        {
+            self.config.multi_bot_tokens.get(idx - 1).cloned()
+        } else {
+            None
+        };
+        let Some(tok) = token else { return };
+        info!("Reconnecting dead MTProto bot client [{client_id}]…");
+        if let Some((id, new_client)) = Self::connect_one(client_id.to_string(), api_id, api_hash, tok).await {
+            self.clients.write().await.insert(id, new_client);
+            self.media_cache.write().await.retain(|(cid, _, _), _| cid != client_id);
+        }
+    }
 
-                let mut tasks = Vec::new();
-                if let Some(tok) = self.config.telegram_bot_token.clone() {
-                    tasks.push(tokio::spawn(Self::connect_one(
-                        "primary".to_string(),
-                        api_id,
-                        api_hash.clone(),
-                        tok,
-                    )));
-                }
-                for (i, tok) in self.config.multi_bot_tokens.iter().enumerate() {
-                    tasks.push(tokio::spawn(Self::connect_one(
-                        format!("multi_{}", i + 1),
-                        api_id,
-                        api_hash.clone(),
-                        tok.clone(),
-                    )));
-                }
+    /// Connects primary + all JELLYFIN_MULTI_TOKEN* bots in parallel if empty.
+    pub async fn get_clients(&self) -> HashMap<String, Client> {
+        {
+            let existing = self.clients.read().await;
+            if !existing.is_empty() {
+                return existing.clone();
+            }
+        }
+        let mut map = HashMap::new();
+        let Some(api_id) = self
+            .config
+            .telegram_api_id
+            .as_deref()
+            .and_then(|s| s.parse::<i32>().ok())
+        else {
+            return map;
+        };
+        let Some(api_hash) = self.config.telegram_api_hash.clone() else {
+            return map;
+        };
 
-                for handle in tasks {
-                    if let Ok(Some((id, client))) = handle.await {
-                        map.insert(id, client);
-                    }
-                }
-                info!(
-                    "MTProto multi-bot pool ready: {} client(s) connected",
-                    map.len()
-                );
-                map
-            })
-            .await
+        let mut tasks = Vec::new();
+        if let Some(tok) = self.config.telegram_bot_token.clone() {
+            tasks.push(tokio::spawn(Self::connect_one(
+                "primary".to_string(),
+                api_id,
+                api_hash.clone(),
+                tok,
+            )));
+        }
+        for (i, tok) in self.config.multi_bot_tokens.iter().enumerate() {
+            tasks.push(tokio::spawn(Self::connect_one(
+                format!("multi_{}", i + 1),
+                api_id,
+                api_hash.clone(),
+                tok.clone(),
+            )));
+        }
+
+        for handle in tasks {
+            if let Ok(Some((id, client))) = handle.await {
+                map.insert(id, client);
+            }
+        }
+        info!(
+            "MTProto multi-bot pool ready: {} client(s) connected",
+            map.len()
+        );
+        if !map.is_empty() {
+            *self.clients.write().await = map.clone();
+        }
+        map
     }
 
     /// Resolves (and caches) a bot's Media handle and exact file size for (chat_id, message_id).
