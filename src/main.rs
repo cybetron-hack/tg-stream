@@ -47,7 +47,7 @@ struct AppState {
     cache: cache::ChunkCache,
     mtproto: stream::MtprotoStreamer,
     upcoming_cache: upcoming::UpcomingCache,
-    catalog_cache: Arc<tokio::sync::RwLock<Option<(std::time::Instant, Vec<MediaItem>)>>>,
+    catalog_cache: Arc<tokio::sync::RwLock<Option<(std::time::Instant, Vec<CatalogItem>)>>>,
 }
 
 fn check_ops_auth(headers: &HeaderMap, expected: &Option<String>) -> bool {
@@ -320,9 +320,9 @@ fn normalize_title_key(title: &str) -> String {
         .collect()
 }
 
-fn dedupe_catalog_items(items: Vec<MediaItem>) -> Vec<MediaItem> {
+fn dedupe_catalog_items(items: Vec<CatalogItem>) -> Vec<CatalogItem> {
     let mut order: Vec<String> = Vec::new();
-    let mut map: std::collections::HashMap<String, MediaItem> = std::collections::HashMap::new();
+    let mut map: std::collections::HashMap<String, CatalogItem> = std::collections::HashMap::new();
 
     for item in items {
         let key = normalize_title_key(&item.title);
@@ -334,7 +334,7 @@ fn dedupe_catalog_items(items: Vec<MediaItem>) -> Vec<MediaItem> {
             }
             continue;
         }
-        if let Some(existing) = map.get_mut(&key) {
+        if let Some(existing) = map.remove(&key) {
             // Prefer the richer entry (more episodes, has IMDb ID / poster) as primary
             let item_score = item.episodes.len() * 10
                 + usize::from(item.imdb_id.as_deref().map_or(false, |s| !s.is_empty())) * 5
@@ -346,9 +346,9 @@ fn dedupe_catalog_items(items: Vec<MediaItem>) -> Vec<MediaItem> {
                 + usize::from(existing.is_series) * 4;
 
             let (mut primary, secondary) = if item_score > exist_score {
-                (item, std::mem::replace(existing, MediaItem::default()))
+                (item, existing)
             } else {
-                (std::mem::replace(existing, MediaItem::default()), item)
+                (existing, item)
             };
 
             // Merge missing variants
@@ -372,7 +372,7 @@ fn dedupe_catalog_items(items: Vec<MediaItem>) -> Vec<MediaItem> {
                 }
                 primary.episodes.sort_by_key(|e| (e.season, e.number));
             }
-            *existing = primary;
+            map.insert(key, primary);
         } else {
             order.push(key.clone());
             map.insert(key, item);
