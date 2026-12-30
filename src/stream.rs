@@ -330,7 +330,7 @@ impl MtprotoStreamer {
         None
     }
 
-fn detect_mime_type(media: &grammers_client::types::Media) -> &'static str {
+    fn detect_mime_type(media: &grammers_client::types::Media) -> &'static str {
     if let grammers_client::types::Media::Document(doc) = media {
         let m = doc.mime_type().unwrap_or("").to_ascii_lowercase();
         let n = doc.name().to_ascii_lowercase();
@@ -389,7 +389,7 @@ fn detect_mime_type(media: &grammers_client::types::Media) -> &'static str {
         let Some((media, total_size)) = resolved else {
             return self.proxy_to_user_sidecar(chat_id, message_id, range_header).await;
         };
-        let mime_type = detect_mime_type(&media);
+        let mime_type = Self::detect_mime_type(&media);
 
         // Telegram bot tokens cannot stream files > 2 GB — route directly to USER_SESSION_STRING sidecar
         if total_size > 2_000_000_000 {
