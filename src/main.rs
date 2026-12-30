@@ -177,6 +177,7 @@ async fn main() {
             "/tg-stream/stream/:chat_id/:message_id/video.mp4",
             get(stream_placeholder),
         )
+        .route("/tg-stream/crash", post(report_crash))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let app = Router::new()
@@ -212,6 +213,43 @@ async fn main() {
     info!("apex-tg-rust listening on http://{addr}");
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind failed");
     axum::serve(listener, app).await.expect("server failed");
+}
+
+/// Forwards an app crash report to the admin's Telegram chat.
+async fn report_crash(
+    State(state): State<AppState>,
+    axum::extract::Extension(user): axum::extract::Extension<AuthedUser>,
+    body: String,
+) -> StatusCode {
+    static LAST_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let report: String = body.chars().take(3500).collect();
+    warn!("App crash from {}: {report}", user.email);
+    let (Some(token), Some(admin_id)) = (
+        state.config.telegram_bot_token.clone(),
+        std::env::var("ADMIN_TELEGRAM_USER_ID").ok().and_then(|s| s.trim().parse::<i64>().ok()),
+    ) else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    // At most one message a minute, so a crash loop cannot flood the chat.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last = LAST_SENT.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(last) < 60 {
+        return StatusCode::TOO_MANY_REQUESTS;
+    }
+    LAST_SENT.store(now, std::sync::atomic::Ordering::Relaxed);
+    let sent = state
+        .http
+        .post(format!("https://api.telegram.org/bot{token}/sendMessage"))
+        .json(&json!({ "chat_id": admin_id, "text": format!("App crash ({})\n{report}", user.email) }))
+        .send()
+        .await;
+    match sent {
+        Ok(r) if r.status().is_success() => StatusCode::NO_CONTENT,
+        _ => StatusCode::BAD_GATEWAY,
+    }
 }
 
 async fn require_auth(
