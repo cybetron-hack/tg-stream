@@ -495,19 +495,14 @@ async fn telegram_webhook(
         state.config.public_base_url, msg.chat.id, msg.message_id
     );
 
-    let canonical_id = if parsed.is_series {
-        let slug = resolved
-            .imdb_id
-            .clone()
-            .unwrap_or_else(|| resolved.title.to_ascii_lowercase().replace(' ', "_"));
-        format!("series_{slug}")
-    } else {
-        resolved
-            .imdb_id
-            .clone()
-            .map(|id| format!("movie_{id}"))
-            .unwrap_or_else(|| format!("{}_{}", msg.chat.id, msg.message_id))
-    };
+    let canonical_id = metadata::canonical_item_id(
+        parsed.is_series,
+        &resolved.title,
+        Some(&resolved.year),
+        resolved.imdb_id.as_deref(),
+        msg.chat.id,
+        msg.message_id,
+    );
 
     let incoming_variant = metadata::parse_stream_variant(
         &raw_label,
@@ -946,15 +941,14 @@ async fn start_reindex(
                     )
                 };
 
-                let canonical_id = if parsed.is_series {
-                    format!("series_{parsed_slug}")
-                } else {
-                    resolved
-                        .imdb_id
-                        .clone()
-                        .map(|id| format!("movie_{id}"))
-                        .unwrap_or_else(|| format!("movie_{}_{}", parsed_slug, resolved.year))
-                };
+                let canonical_id = metadata::canonical_item_id(
+                    parsed.is_series,
+                    &resolved.title,
+                    Some(&resolved.year),
+                    resolved.imdb_id.as_deref(),
+                    chat_id,
+                    msg_id,
+                );
                 let _ = is_locked;
                 let stream_url = format!(
                     "{}/tg-stream/stream/{}/{}/video.mp4",
