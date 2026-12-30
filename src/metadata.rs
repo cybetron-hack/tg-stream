@@ -1270,3 +1270,35 @@ mod tests {
         assert!(m3.is_series);
     }
 }
+
+/// Generates a canonical, collision-resistant catalog ID shared by webhook and reindex paths.
+pub fn canonical_item_id(
+    is_series: bool,
+    title: &str,
+    year: Option<&str>,
+    imdb_id: Option<&str>,
+    chat_id: i64,
+    message_id: i64,
+) -> String {
+    if let Some(imdb) = imdb_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return imdb.to_ascii_lowercase();
+    }
+    let slug: String = title
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect::<String>()
+        .split('_')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("_");
+    if slug.is_empty() {
+        return format!("tg_{chat_id}_{message_id}");
+    }
+    let prefix = if is_series { "series" } else { "movie" };
+    match year.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(y) if !is_series => format!("{prefix}_{slug}_{y}"),
+        _ => format!("{prefix}_{slug}"),
+    }
+}
