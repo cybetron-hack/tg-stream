@@ -47,6 +47,7 @@ struct AppState {
     cache: cache::ChunkCache,
     mtproto: stream::MtprotoStreamer,
     upcoming_cache: upcoming::UpcomingCache,
+    catalog_cache: Arc<tokio::sync::RwLock<Option<(std::time::Instant, Vec<MediaItem>)>>>,
 }
 
 fn check_ops_auth(headers: &HeaderMap, expected: &Option<String>) -> bool {
@@ -134,6 +135,7 @@ async fn main() {
         cache: cache::ChunkCache::new(32 * 1024 * 1024), // 32 MB budget for Render 512 MB tier
         mtproto,
         upcoming_cache,
+        catalog_cache: Arc::new(tokio::sync::RwLock::new(None)),
     };
 
     // Auto-run /tg-stream/reindex then /tg-stream/enrich 30s after startup and every 24 hours
@@ -309,11 +311,99 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+fn normalize_title_key(title: &str) -> String {
+    title
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+fn dedupe_catalog_items(items: Vec<MediaItem>) -> Vec<MediaItem> {
+    let mut order: Vec<String> = Vec::new();
+    let mut map: std::collections::HashMap<String, MediaItem> = std::collections::HashMap::new();
+
+    for item in items {
+        let key = normalize_title_key(&item.title);
+        if key.is_empty() {
+            let fallback = format!("id_{}", item.id);
+            if !map.contains_key(&fallback) {
+                order.push(fallback.clone());
+                map.insert(fallback, item);
+            }
+            continue;
+        }
+        if let Some(existing) = map.get_mut(&key) {
+            // Prefer the richer entry (more episodes, has IMDb ID / poster) as primary
+            let item_score = item.episodes.len() * 10
+                + usize::from(item.imdb_id.as_deref().map_or(false, |s| !s.is_empty())) * 5
+                + usize::from(item.poster_url.as_deref().map_or(false, |s| !s.is_empty())) * 3
+                + usize::from(item.is_series) * 4;
+            let exist_score = existing.episodes.len() * 10
+                + usize::from(existing.imdb_id.as_deref().map_or(false, |s| !s.is_empty())) * 5
+                + usize::from(existing.poster_url.as_deref().map_or(false, |s| !s.is_empty())) * 3
+                + usize::from(existing.is_series) * 4;
+
+            let (mut primary, secondary) = if item_score > exist_score {
+                (item, std::mem::replace(existing, MediaItem::default()))
+            } else {
+                (std::mem::replace(existing, MediaItem::default()), item)
+            };
+
+            // Merge missing variants
+            for v in secondary.variants {
+                if !primary.variants.iter().any(|ev| ev.message_id == v.message_id && ev.chat_id == v.chat_id) {
+                    primary.variants.push(v);
+                }
+            }
+            // Merge missing episodes for series
+            if primary.is_series {
+                for ep in secondary.episodes {
+                    if let Some(existing_ep) = primary.episodes.iter_mut().find(|e| e.season == ep.season && e.number == ep.number) {
+                        for v in ep.variants {
+                            if !existing_ep.variants.iter().any(|ev| ev.message_id == v.message_id && ev.chat_id == v.chat_id) {
+                                existing_ep.variants.push(v);
+                            }
+                        }
+                    } else {
+                        primary.episodes.push(ep);
+                    }
+                }
+                primary.episodes.sort_by_key(|e| (e.season, e.number));
+            }
+            *existing = primary;
+        } else {
+            order.push(key.clone());
+            map.insert(key, item);
+        }
+    }
+
+    order.into_iter().filter_map(|k| map.remove(&k)).collect()
+}
+
 async fn get_catalog(State(state): State<AppState>) -> impl IntoResponse {
-    let items = match &state.pg {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(45);
+    {
+        let guard = state.catalog_cache.read().await;
+        if let Some((cached_at, cached_items)) = guard.as_ref() {
+            if cached_at.elapsed() < TTL {
+                return Json(CatalogResponse {
+                    count: cached_items.len(),
+                    items: cached_items.clone(),
+                });
+            }
+        }
+    }
+    let raw_items = match &state.pg {
         Some(pg) => pg.list_items().await,
         None => state.db.list_items().unwrap_or_default(),
     };
+    let items = dedupe_catalog_items(raw_items);
+    {
+        let mut guard = state.catalog_cache.write().await;
+        *guard = Some((std::time::Instant::now(), items.clone()));
+    }
     Json(CatalogResponse {
         count: items.len(),
         items,
