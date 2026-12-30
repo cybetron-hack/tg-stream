@@ -1,5 +1,6 @@
 mod cache;
 mod config;
+mod fcm;
 mod db;
 mod metadata;
 mod models;
@@ -441,6 +442,13 @@ async fn telegram_webhook(
         };
         if let Some(pg) = &state.pg {
             let _ = pg.set_approval_status(&target_email, approved).await;
+            if let Some(fcm_token) = pg.get_fcm_token(&target_email).await {
+                let http = state.http.clone();
+                let email_for_push = target_email.clone();
+                tokio::spawn(async move {
+                    fcm::send_approval_push(http, fcm_token, email_for_push, approved).await;
+                });
+            }
         }
         let (label, access_line) = if approved {
             ("✅ Account Approved", "🔓 Access: Granted")
@@ -1706,6 +1714,8 @@ struct RegisterRequest {
     name: String,
     #[serde(default)]
     profile_image_url: Option<String>,
+    #[serde(default)]
+    fcm_token: Option<String>,
 }
 
 async fn auth_register(
@@ -1737,6 +1747,9 @@ async fn auth_register(
         Err(err) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": err.to_string() })));
         }
+    }
+    if let Some(tok) = req.fcm_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = pg.set_fcm_token(&email, tok).await;
     }
     // Notify admin in Telegram with Approve / Reject inline buttons
     if let (Some(tok), Some(admin_id)) = (

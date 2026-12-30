@@ -123,6 +123,9 @@ impl PgCatalog {
         let _ = sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user'")
             .execute(&self.pool)
             .await;
+        let _ = sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS fcm_token TEXT")
+            .execute(&self.pool)
+            .await;
         let _ = sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS expires_at BIGINT")
             .execute(&self.pool)
             .await;
@@ -344,6 +347,26 @@ impl PgCatalog {
             .await
             .ok()??;
         row.try_get("approval_status").ok()
+    }
+
+    pub async fn set_fcm_token(&self, email: &str, token: &str) -> Result<(), sqlx::Error> {
+        let norm_email = email.trim().to_ascii_lowercase();
+        sqlx::query("UPDATE users SET fcm_token = $2, updated_at = EXTRACT(EPOCH FROM NOW())::BIGINT WHERE email = $1")
+            .bind(&norm_email)
+            .bind(token.trim())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_fcm_token(&self, email: &str) -> Option<String> {
+        let norm_email = email.trim().to_ascii_lowercase();
+        let row = sqlx::query("SELECT fcm_token FROM users WHERE email = $1")
+            .bind(&norm_email)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()??;
+        row.try_get::<Option<String>, _>("fcm_token").ok().flatten().filter(|s| !s.trim().is_empty())
     }
 
     pub async fn set_user_active(&self, email: &str, active: bool) -> Result<u64, sqlx::Error> {
