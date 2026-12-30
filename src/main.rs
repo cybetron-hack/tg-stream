@@ -1776,9 +1776,6 @@ async fn engine_config(
         None => {
             return (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": "unauthorized" })));
         }
-        Some((_, role)) if !role.eq_ignore_ascii_case("admin") => {
-            return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "admin role required" })));
-        }
         Some(_) => {}
     }
     let Some(api_id) = state.config.telegram_api_id.as_deref() else {
