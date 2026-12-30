@@ -339,11 +339,11 @@ fn dedupe_catalog_items(items: Vec<CatalogItem>) -> Vec<CatalogItem> {
             let item_score = item.episodes.len() * 10
                 + usize::from(item.imdb_id.as_deref().map_or(false, |s| !s.is_empty())) * 5
                 + usize::from(item.poster_url.as_deref().map_or(false, |s| !s.is_empty())) * 3
-                + usize::from(item.is_series) * 4;
+                + usize::from(!item.episodes.is_empty()) * 4;
             let exist_score = existing.episodes.len() * 10
                 + usize::from(existing.imdb_id.as_deref().map_or(false, |s| !s.is_empty())) * 5
                 + usize::from(existing.poster_url.as_deref().map_or(false, |s| !s.is_empty())) * 3
-                + usize::from(existing.is_series) * 4;
+                + usize::from(!existing.episodes.is_empty()) * 4;
 
             let (mut primary, secondary) = if item_score > exist_score {
                 (item, existing)
@@ -358,7 +358,7 @@ fn dedupe_catalog_items(items: Vec<CatalogItem>) -> Vec<CatalogItem> {
                 }
             }
             // Merge missing episodes for series
-            if primary.is_series {
+            if !primary.episodes.is_empty() || !secondary.episodes.is_empty() {
                 for ep in secondary.episodes {
                     if let Some(existing_ep) = primary.episodes.iter_mut().find(|e| e.season == ep.season && e.number == ep.number) {
                         for v in ep.variants {
