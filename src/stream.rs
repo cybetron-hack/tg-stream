@@ -330,6 +330,26 @@ impl MtprotoStreamer {
         None
     }
 
+fn detect_mime_type(media: &grammers_client::types::Media) -> &'static str {
+    if let grammers_client::types::Media::Document(doc) = media {
+        let m = doc.mime_type().unwrap_or("").to_ascii_lowercase();
+        let n = doc.name().to_ascii_lowercase();
+        if m.contains("mp4") || n.ends_with(".mp4") || n.ends_with(".m4v") {
+            return "video/mp4";
+        }
+        if m.contains("webm") || n.ends_with(".webm") {
+            return "video/webm";
+        }
+        if m.contains("avi") || n.ends_with(".avi") {
+            return "video/x-msvideo";
+        }
+        if m.contains("quicktime") || n.ends_with(".mov") {
+            return "video/quicktime";
+        }
+    }
+    "video/x-matroska"
+}
+
     /// Streams raw video bytes using parallel multi-bot chunk striping and HTTP 206 ranges.
     pub async fn stream_video(
         &self,
@@ -366,9 +386,10 @@ impl MtprotoStreamer {
                 .await;
         pool.release(&first_cid);
 
-        let Some((_media, total_size)) = resolved else {
+        let Some((media, total_size)) = resolved else {
             return self.proxy_to_user_sidecar(chat_id, message_id, range_header).await;
         };
+        let mime_type = detect_mime_type(&media);
 
         // Telegram bot tokens cannot stream files > 2 GB — route directly to USER_SESSION_STRING sidecar
         if total_size > 2_000_000_000 {
@@ -489,7 +510,7 @@ impl MtprotoStreamer {
         let mut resp = Response::new(Body::from_stream(stream));
         *resp.status_mut() = status;
         let headers = resp.headers_mut();
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/x-matroska"));
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime_type));
         headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-transform"));
         if let Some(len) = total_needed {
