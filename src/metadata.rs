@@ -442,6 +442,14 @@ pub async fn resolve_imdb_then_tmdb(
     }
 }
 
+fn norm_alpha(s: &str) -> String {
+    s.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
 async fn fetch_imdb_suggestion(
     client: &reqwest::Client,
     parsed: &ParsedMediaMeta,
@@ -466,7 +474,38 @@ async fn fetch_imdb_suggestion(
 
     // Strictly select real titles (IMDb ID starts with "tt") and pick the highest-scoring match
     let target_title = parsed.title.trim().to_ascii_lowercase();
+    let target_norm = norm_alpha(&target_title);
     let target_year = parsed.year.as_deref().and_then(|y| y.parse::<i64>().ok());
+
+    let scored = |entry: &&serde_json::Value| -> i64 {
+        let mut score: i64 = 0;
+        let cand_title = entry.get("l").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+        let cand_norm = norm_alpha(&cand_title);
+        let cand_year = entry.get("y").and_then(|v| v.as_i64());
+        let qid = entry.get("qid").and_then(|v| v.as_str()).unwrap_or("");
+
+        if !cand_norm.is_empty() && cand_norm == target_norm {
+            score += 150;
+        } else if !target_norm.is_empty() && cand_norm.contains(&target_norm) {
+            score += 10;
+        }
+        let extra_words = cand_title.split_whitespace().count() as i64
+            - target_title.split_whitespace().count() as i64;
+        if extra_words > 0 {
+            score -= extra_words * 30;
+        }
+        if let (Some(ty), Some(cy)) = (target_year, cand_year) {
+            if ty == cy {
+                score += 80;
+            } else if (ty - cy).abs() > 1 {
+                score -= 60;
+            }
+        }
+        if (!parsed.is_series && qid == "movie") || (parsed.is_series && qid == "tvSeries") {
+            score += 25;
+        }
+        score
+    };
 
     let first = arr
         .iter()
@@ -477,34 +516,15 @@ async fn fetch_imdb_suggestion(
                 .map(|id| id.starts_with("tt"))
                 .unwrap_or(false)
         })
-        .max_by_key(|entry| {
-            let mut score: i64 = 0;
-            let cand_title = entry.get("l").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
-            let cand_year = entry.get("y").and_then(|v| v.as_i64());
-            let qid = entry.get("qid").and_then(|v| v.as_str()).unwrap_or("");
+        .max_by_key(scored)?;
 
-            if cand_title == target_title {
-                score += 100;
-            } else if cand_title.contains(&target_title) {
-                score += 30;
-            }
-            let extra_words = cand_title.split_whitespace().count() as i64
-                - target_title.split_whitespace().count() as i64;
-            if extra_words > 0 {
-                score -= extra_words * 15;
-            }
-            if let (Some(ty), Some(cy)) = (target_year, cand_year) {
-                if ty == cy {
-                    score += 80;
-                } else if (ty - cy).abs() > 1 {
-                    score -= 40;
-                }
-            }
-            if (!parsed.is_series && qid == "movie") || (parsed.is_series && qid == "tvSeries") {
-                score += 25;
-            }
-            score
-        })?;
+    // Reject loose partial matches (e.g. "Chinatown Connection" for "China Town")
+    if parsed.imdb_id.is_none() {
+        let cand_norm = norm_alpha(first.get("l").and_then(|v| v.as_str()).unwrap_or(""));
+        if cand_norm != target_norm && scored(&first) < 80 {
+            return None;
+        }
+    }
     let id = first.get("id")?.as_str()?.to_string();
     let l = first.get("l")?.as_str()?.to_string();
     let y = first
