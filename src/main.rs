@@ -143,7 +143,7 @@ async fn main() {
         let enrich_http = state.http.clone();
         let enrich_ops_key = state.config.ops_key.clone();
         let reindex_url = format!("http://127.0.0.1:{port}/tg-stream/reindex?start_id=1");
-        let enrich_url = format!("http://127.0.0.1:{port}/tg-stream/enrich");
+        let enrich_url = format!("http://127.0.0.1:{port}/tg-stream/enrich?force=true");
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             loop {
