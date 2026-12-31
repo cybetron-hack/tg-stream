@@ -1530,9 +1530,16 @@ async fn reconcile(
 }
 
 /// Re-enriches all existing catalog items in Supabase/SQLite using TMDB_API_KEY.
+#[derive(Debug, Default, Deserialize)]
+struct EnrichQuery {
+    #[serde(default)]
+    force: bool,
+}
+
 async fn enrich_history(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<EnrichQuery>,
 ) -> impl IntoResponse {
     if !check_ops_auth(&headers, &state.config.ops_key) {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
@@ -1552,13 +1559,25 @@ async fn enrich_history(
 
     let checked = items.len();
     let mut enriched = 0usize;
+    let force = query.force;
 
     for mut item in items {
-        let mut parsed = parse_media_meta(&item.title);
-        if parsed.imdb_id.is_none() {
+        let is_manual = item.metadata_source == "manual_override";
+        let raw_source = if force && !is_manual {
+            item.variants
+                .iter()
+                .map(|v| v.file_name.trim())
+                .find(|s| !s.is_empty())
+                .unwrap_or(item.title.as_str())
+                .to_string()
+        } else {
+            item.title.clone()
+        };
+        let mut parsed = parse_media_meta(&raw_source);
+        if !(force && !is_manual) && parsed.imdb_id.is_none() {
             parsed.imdb_id = item.imdb_id.clone();
         }
-        if parsed.year.is_none() && !item.year.is_empty() && item.year != "—" {
+        if parsed.year.is_none() && !item.year.is_empty() && item.year != "—" && !(force && !is_manual) {
             parsed.year = Some(item.year.clone());
         }
         if parsed.language.is_none() {
@@ -1567,7 +1586,7 @@ async fn enrich_history(
         if item.genre.eq_ignore_ascii_case("Series") || item.episodes.len() > 1 {
             parsed.is_series = true;
         }
-        let resolved = if item.metadata_source == "manual_override" && item.tmdb_id.is_some() {
+        let resolved = if is_manual && item.tmdb_id.is_some() {
             let tid = item.tmdb_id.unwrap();
             let kind = if item.genre.starts_with("Series") || !item.episodes.is_empty() {
                 "tv"
@@ -1662,23 +1681,26 @@ async fn enrich_history(
                 }
             }
         }
-        if updated {
-            if item.year == "—" || item.year.is_empty() {
-                item.year = resolved.year;
+        let force_replace = force && !is_manual;
+        if updated || force_replace {
+            if force_replace || item.year == "—" || item.year.is_empty() {
+                if !resolved.year.is_empty() && resolved.year != "—" {
+                    item.year = resolved.year;
+                }
             }
             if !resolved.rating.is_empty() && resolved.rating != "—" && resolved.rating != "IMDb" {
                 item.rating = resolved.rating;
             }
-            if item.poster_url.is_none() {
+            if (force_replace && resolved.poster_url.is_some()) || item.poster_url.is_none() {
                 item.poster_url = resolved.poster_url;
             }
-            if item.backdrop_url.is_none() {
+            if (force_replace && resolved.backdrop_url.is_some()) || item.backdrop_url.is_none() {
                 item.backdrop_url = resolved.backdrop_url;
             }
-            if item.imdb_id.is_none() {
+            if (force_replace && resolved.imdb_id.is_some()) || item.imdb_id.is_none() {
                 item.imdb_id = resolved.imdb_id;
             }
-            if item.tmdb_id.is_none() {
+            if (force_replace && resolved.tmdb_id.is_some()) || item.tmdb_id.is_none() {
                 item.tmdb_id = resolved.tmdb_id;
             }
             item.metadata_source = resolved.source;
