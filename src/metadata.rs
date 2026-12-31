@@ -450,6 +450,20 @@ fn norm_alpha(s: &str) -> String {
         .collect()
 }
 
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 async fn fetch_imdb_suggestion(
     client: &reqwest::Client,
     parsed: &ParsedMediaMeta,
@@ -466,7 +480,7 @@ async fn fetch_imdb_suggestion(
     let url = format!(
         "https://v3.sg.media-imdb.com/suggestion/{}/{}.json",
         first_char,
-        query.replace(' ', "_")
+        url_encode(&query.replace(' ', "_"))
     );
     let resp = client.get(&url).send().await.ok()?;
     let json: serde_json::Value = resp.json().await.ok()?;
@@ -498,7 +512,7 @@ async fn fetch_imdb_suggestion(
             if ty == cy {
                 score += 80;
             } else if (ty - cy).abs() > 1 {
-                score -= 60;
+                score -= 100;
             }
         }
         if (!parsed.is_series && qid == "movie") || (parsed.is_series && qid == "tvSeries") {
@@ -510,18 +524,30 @@ async fn fetch_imdb_suggestion(
     let first = arr
         .iter()
         .filter(|entry| {
-            entry
+            let valid_id = entry
                 .get("id")
                 .and_then(|v| v.as_str())
                 .map(|id| id.starts_with("tt"))
-                .unwrap_or(false)
+                .unwrap_or(false);
+            if !valid_id {
+                return false;
+            }
+            // Hard +-1 year filter when year is known and no explicit IMDb ID was supplied
+            if parsed.imdb_id.is_none() {
+                if let (Some(ty), Some(cy)) = (target_year, entry.get("y").and_then(|v| v.as_i64())) {
+                    if (ty - cy).abs() > 1 {
+                        return false;
+                    }
+                }
+            }
+            true
         })
         .max_by_key(scored)?;
 
     // Reject loose partial matches (e.g. "Chinatown Connection" for "China Town")
     if parsed.imdb_id.is_none() {
         let cand_norm = norm_alpha(first.get("l").and_then(|v| v.as_str()).unwrap_or(""));
-        if cand_norm != target_norm && scored(&first) < 80 {
+        if target_norm.is_empty() || (cand_norm != target_norm && scored(&first) < 80) {
             return None;
         }
     }
@@ -607,16 +633,13 @@ async fn fetch_tmdb_fallback(
     language: Option<&str>,
 ) -> Option<ResolvedMetadata> {
     let is_bearer = api_key.trim().starts_with("eyJ");
+    let encoded_title = url_encode(title.trim());
     let mut url = if is_bearer {
-        format!(
-            "https://api.themoviedb.org/3/search/multi?query={}",
-            title.replace(' ', "%20")
-        )
+        format!("https://api.themoviedb.org/3/search/multi?query={encoded_title}")
     } else {
         format!(
-            "https://api.themoviedb.org/3/search/multi?api_key={}&query={}",
-            api_key.trim(),
-            title.replace(' ', "%20")
+            "https://api.themoviedb.org/3/search/multi?api_key={}&query={encoded_title}",
+            api_key.trim()
         )
     };
     if let Some(y) = year {
@@ -630,12 +653,58 @@ async fn fetch_tmdb_fallback(
     let resp = req.send().await.ok()?;
     let json: serde_json::Value = resp.json().await.ok()?;
     let results = json.get("results")?.as_array()?;
-    let target_title = title.trim().to_ascii_lowercase();
+    let target_norm = norm_alpha(title);
+    if target_norm.is_empty() {
+        return None;
+    }
     let expected_type = if is_series { "tv" } else { "movie" };
     let target_lang = language.map(|l| l.to_ascii_lowercase());
 
     // Hard +-1 year filter when year is known so a 2026 movie never matches a 2004 release
     let parsed_year_num = year.and_then(|y| y.parse::<i32>().ok());
+    let score_item = |item: &&serde_json::Value| -> i32 {
+        let mut score: i32 = 0;
+        let mt = item.get("media_type").and_then(|v| v.as_str()).unwrap_or("");
+        if mt == expected_type {
+            score += 40;
+        }
+        let cand_title = item
+            .get("title")
+            .or_else(|| item.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let cand_norm = norm_alpha(cand_title);
+        if cand_norm == target_norm {
+            score += 100;
+        } else if cand_norm.contains(&target_norm) || target_norm.contains(&cand_norm) {
+            score += 15;
+        }
+        if let Some(y) = year {
+            let ry = item
+                .get("release_date")
+                .or_else(|| item.get("first_air_date"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.get(..4))
+                .unwrap_or("");
+            if ry == y {
+                score += 35;
+            }
+        }
+        if let Some(ref lang) = target_lang {
+            let ol = item.get("original_language").and_then(|v| v.as_str()).unwrap_or("");
+            if (lang.contains("malayalam") && ol == "ml")
+                || (lang.contains("tamil") && ol == "ta")
+                || (lang.contains("hindi") && ol == "hi")
+                || (lang.contains("telugu") && ol == "te")
+                || (lang.contains("kannada") && ol == "kn")
+                || (lang.contains("english") && ol == "en")
+            {
+                score += 80;
+            }
+        }
+        score
+    };
+
     let first = results
         .iter()
         .filter(|item| {
@@ -658,49 +727,19 @@ async fn fetch_tmdb_fallback(
             }
             true
         })
-        .max_by_key(|item| {
-            let mut score: i32 = 0;
-            let mt = item.get("media_type").and_then(|v| v.as_str()).unwrap_or("");
-            if mt == expected_type {
-                score += 40;
-            }
-            let cand_title = item
-                .get("title")
-                .or_else(|| item.get("name"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if cand_title == target_title {
-                score += 100;
-            } else if cand_title.contains(&target_title) {
-                score += 15;
-            }
-            if let Some(y) = year {
-                let ry = item
-                    .get("release_date")
-                    .or_else(|| item.get("first_air_date"))
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.get(..4))
-                    .unwrap_or("");
-                if ry == y {
-                    score += 35;
-                }
-            }
-            if let Some(ref lang) = target_lang {
-                let ol = item.get("original_language").and_then(|v| v.as_str()).unwrap_or("");
-                if (lang.contains("malayalam") && ol == "ml")
-                    || (lang.contains("tamil") && ol == "ta")
-                    || (lang.contains("hindi") && ol == "hi")
-                    || (lang.contains("telugu") && ol == "te")
-                    || (lang.contains("kannada") && ol == "kn")
-                    || (lang.contains("english") && ol == "en")
-                {
-                    score += 80;
-                }
-            }
-            score
-        })?;
+        .max_by_key(score_item)?;
+
+    // Reject weak/unrelated fallback matches that merely share a release year or type
+    let best_title_norm = norm_alpha(
+        first
+            .get("title")
+            .or_else(|| first.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+    );
+    if best_title_norm != target_norm && score_item(&first) < 90 {
+        return None;
+    }
     let tmdb_id = first.get("id").and_then(|v| v.as_u64());
     let resolved_title = first
         .get("title")
